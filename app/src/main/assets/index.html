@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CamStream</title>
+<style>
+  :root { color-scheme: dark; --bg:#111418; --card:#1b2027; --line:#2c3440; --fg:#e6e9ee; --dim:#8b95a5; --acc:#3b9cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; }
+  header { display:flex; align-items:center; gap:16px; padding:10px 16px; background:var(--card); border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  #status { color:var(--dim); font-size:13px; }
+  main { display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:16px; padding:16px; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:16px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:0 0 10px; }
+  #videoWrap { background:#000; border-radius:8px; overflow:hidden; text-align:center; }
+  #video { width:100%; max-height:80vh; object-fit:contain; display:block; margin:auto; }
+  .toolbar { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+  button, select, input[type=text] { background:#232a33; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--acc); }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  button.on { border-color:var(--acc); color:var(--acc); }
+  .row { display:grid; grid-template-columns:130px 1fr; gap:8px; align-items:center; margin:8px 0; }
+  .row > label { color:var(--dim); }
+  .row select, .row input[type=text] { width:100%; }
+  input[type=range] { width:100%; }
+  .val { color:var(--dim); font-size:12px; }
+  .grid3 { display:grid; grid-template-columns:repeat(3, 34px); gap:4px; }
+  .grid3 button { padding:0; height:30px; } .grid3 button.sel { background:var(--acc); border-color:var(--acc); }
+  .urls code { display:block; word-break:break-all; background:#10141a; padding:4px 6px; border-radius:4px; margin:4px 0; user-select:all; }
+  #msg { min-height:18px; font-size:12px; color:#ffb454; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CamStream</h1>
+  <span id="status">connecting...</span>
+</header>
+<main>
+  <section>
+    <div id="videoWrap"><img id="video" alt="stream"></div>
+    <div class="toolbar">
+      <button id="btnAudio">&#128263; Audio off</button>
+      <button id="btnSnap">&#128247; Snapshot</button>
+      <button id="btnFull">&#9974; Fullscreen</button>
+      <button id="btnReload">&#8635; Reload</button>
+    </div>
+    <div class="card urls" style="margin-top:16px">
+      <h2>Stream URLs</h2>
+      <div>RTSP (VLC, ffplay, ...)</div><code id="urlRtsp"></code>
+      <div>MJPEG (browsers, VLC, ...)</div><code id="urlMjpeg"></code>
+      <div>Snapshot</div><code id="urlSnap"></code>
+      <div>Audio (WAV)</div><code id="urlAudio"></code>
+    </div>
+  </section>
+  <aside>
+    <div id="msg"></div>
+
+    <div class="card">
+      <h2>Video</h2>
+      <div class="row"><label>Camera</label>
+        <div style="display:flex; gap:6px"><select id="camera" style="flex:1"></select><button id="btnFlip" title="Switch front/back">&#128260;</button></div></div>
+      <div class="row"><label>Resolution</label><select id="size"></select></div>
+      <div class="row"><label>Frame rate</label><select id="fps"></select></div>
+      <div class="row"><label>Rotation</label><select id="rotation">
+        <option value="0">0&deg;</option><option value="90">90&deg;</option><option value="180">180&deg;</option><option value="270">270&deg;</option></select></div>
+      <div class="row"><label>Mirror</label><input type="checkbox" id="mirror"></div>
+      <div class="row"><label>Audio</label><input type="checkbox" id="audio"></div>
+      <div class="row"><label>Bitrate</label><div><input type="range" id="bitrateKbps" min="500" max="20000" step="250"><span class="val" id="bitrateVal"></span></div></div>
+      <div class="row"><label>JPEG quality</label><div><input type="range" id="jpegQuality" min="20" max="100" step="5"><span class="val" id="jpegVal"></span></div></div>
+      <button class="primary" id="btnApplyVideo">Apply camera / resolution / fps</button>
+      <div class="val" id="h264warn"></div>
+    </div>
+
+    <div class="card" id="cardControls">
+      <h2>Camera controls</h2>
+      <div class="row" id="rowZoom"><label>Zoom</label><div><input type="range" id="zoom" step="0.1"><span class="val" id="zoomVal"></span></div></div>
+      <div class="row" id="rowExposure"><label>Exposure</label><div><input type="range" id="exposure" step="1"><span class="val" id="exposureVal"></span></div></div>
+      <div class="row" id="rowAf"><label>Focus mode</label><select id="afMode"></select></div>
+      <div class="row" id="rowFocus"><label>Focus distance</label><div><input type="range" id="focusDistance" step="0.1"><span class="val" id="focusVal"></span></div></div>
+      <div class="row" id="rowAwb"><label>White balance</label><select id="awbMode"></select></div>
+      <div class="row" id="rowEffect"><label>Effect</label><select id="effect"></select></div>
+      <div class="row" id="rowBanding"><label>Anti-banding</label><select id="antibanding"></select></div>
+      <div class="row" id="rowTorch"><label>Torch</label><input type="checkbox" id="torch"></div>
+      <div class="row" id="rowAeLock"><label>Lock exposure</label><input type="checkbox" id="aeLock"></div>
+      <div class="row" id="rowAwbLock"><label>Lock white bal.</label><input type="checkbox" id="awbLock"></div>
+      <div class="row" id="rowStab"><label>Stabilization</label><input type="checkbox" id="stabilization"></div>
+    </div>
+
+    <div class="card">
+      <h2>Text overlay</h2>
+      <div class="row"><label>Text</label><input type="text" id="overlayText" maxlength="200" placeholder="empty = off"></div>
+      <div class="row"><label>Position</label><div class="grid3" id="posGrid"></div></div>
+      <div class="row"><label>Font</label><select id="overlayFont"></select></div>
+      <div class="row"><label>Style</label><div><label><input type="checkbox" id="overlayBold"> bold</label> &nbsp; <label><input type="checkbox" id="overlayItalic"> italic</label></div></div>
+      <div class="row"><label>Color</label><input type="color" id="overlayColor"></div>
+      <div class="row"><label>Size</label><div><input type="range" id="overlaySize" min="1" max="20" step="1"><span class="val" id="overlaySizeVal"></span></div></div>
+    </div>
+  </aside>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const POS = [['tl','Top left'],['tc','Top center'],['tr','Top right'],['ml','Middle left'],['c','Center'],['mr','Middle right'],['bl','Bottom left'],['bc','Bottom center'],['br','Bottom right']];
+  let caps = null, S = {}, audioEl = null, debounce = {};
+
+  const camById = id => caps.cameras.find(c => c.id === id) || caps.cameras[0];
+  const curCam = () => camById(S.cameraId);
+  const msg = t => { $('msg').textContent = t || ''; if (t) setTimeout(() => { if ($('msg').textContent === t) $('msg').textContent = ''; }, 5000); };
+
+  async function post(patch) {
+    try {
+      const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+      const j = await r.json();
+      if (!r.ok) { msg(j.error || 'Error ' + r.status); return false; }
+      S = j;
+      return true;
+    } catch (e) { msg('Request failed: ' + e); return false; }
+  }
+
+  function send(patch, delay) {
+    const key = Object.keys(patch).join(',');
+    clearTimeout(debounce[key]);
+    debounce[key] = setTimeout(async () => { if (await post(patch)) fill(); }, delay || 0);
+  }
+
+  function options(sel, items, current) {
+    sel.innerHTML = '';
+    for (const [v, label] of items) {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = label; if (String(v) === String(current)) o.selected = true;
+      sel.appendChild(o);
+    }
+  }
+
+  function show(rowId, visible) { $(rowId).classList.toggle('hidden', !visible); }
+
+  function fillSizes(cam, w, h, fps) {
+    options($('size'), cam.sizes.map(s => [s.width + 'x' + s.height, s.width + ' x ' + s.height + (s.h264 ? '' : '  (no H.264)') + '  - up to ' + Math.max(...s.fps) + ' fps']), w + 'x' + h);
+    fillFps(cam, $('size').value, fps);
+  }
+
+  function fillFps(cam, sizeKey, fps) {
+    const [w, h] = sizeKey.split('x').map(Number);
+    const sz = cam.sizes.find(s => s.width === w && s.height === h) || cam.sizes[0];
+    let best = sz.fps[0];
+    for (const f of sz.fps) if (Math.abs(f - fps) < Math.abs(best - fps)) best = f;
+    options($('fps'), sz.fps.map(f => [f, f + ' fps']), best);
+    $('h264warn').textContent = sz.h264 ? '' : 'This resolution is not supported by the phone\'s H.264 encoder: RTSP may fail, MJPEG still works.';
+  }
+
+  function range(id, valId, min, max, value, fmt) {
+    const el = $(id); el.min = min; el.max = max;
+    if (document.activeElement === el) return; // don't fight the user while dragging
+    el.value = value;
+    $(valId).textContent = ' ' + fmt(value);
+  }
+
+  function fill() {
+    const cam = curCam();
+    options($('camera'), caps.cameras.map(c => [c.id, c.facing + ' (' + c.id + ')']), S.cameraId);
+    fillSizes(cam, S.width, S.height, S.fps);
+    $('rotation').value = S.rotation;
+    $('mirror').checked = S.mirror;
+    $('audio').checked = S.audio;
+    range('bitrateKbps', 'bitrateVal', 500, 20000, S.bitrateKbps, v => (v / 1000).toFixed(2) + ' Mbit/s');
+    range('jpegQuality', 'jpegVal', 20, 100, S.jpegQuality, v => v + ' %');
+
+    show('rowZoom', cam.zoomMax > 1.05);
+    range('zoom', 'zoomVal', 1, cam.zoomMax, S.zoom, v => Number(v).toFixed(1) + 'x');
+    show('rowExposure', cam.exposure.min !== cam.exposure.max);
+    $('exposure').min = cam.exposure.min; $('exposure').max = cam.exposure.max;
+    if (document.activeElement !== $('exposure')) $('exposure').value = S.exposure;
+    $('exposureVal').textContent = ' ' + (S.exposure * cam.exposure.step).toFixed(1) + ' EV';
+    show('rowAf', cam.afModes.length > 1);
+    options($('afMode'), cam.afModes.map(m => [m.id, m.name]), S.afMode);
+    show('rowFocus', S.afMode === 0 && cam.minFocusDistance > 0);
+    range('focusDistance', 'focusVal', 0, cam.minFocusDistance, S.focusDistance, v => Number(v).toFixed(1) + ' dpt (0 = infinity)');
+    show('rowAwb', cam.awbModes.length > 1);
+    options($('awbMode'), cam.awbModes.map(m => [m.id, m.name]), S.awbMode);
+    show('rowEffect', cam.effects.length > 1);
+    options($('effect'), cam.effects.map(m => [m.id, m.name]), S.effect);
+    show('rowBanding', cam.antibanding.length > 1);
+    options($('antibanding'), cam.antibanding.map(m => [m.id, m.name]), S.antibanding);
+    show('rowTorch', cam.flash); $('torch').checked = S.torch;
+    show('rowAeLock', cam.aeLock); $('aeLock').checked = S.aeLock;
+    show('rowAwbLock', cam.awbLock); $('awbLock').checked = S.awbLock;
+    show('rowStab', cam.stabilization); $('stabilization').checked = S.stabilization;
+
+    if (document.activeElement !== $('overlayText')) $('overlayText').value = S.overlayText;
+    for (const b of $('posGrid').children) b.classList.toggle('sel', b.dataset.pos === S.overlayPos);
+    options($('overlayFont'), caps.fonts.map(f => [f, f]), S.overlayFont);
+    $('overlayBold').checked = S.overlayBold;
+    $('overlayItalic').checked = S.overlayItalic;
+    $('overlayColor').value = S.overlayColor.toLowerCase();
+    range('overlaySize', 'overlaySizeVal', 1, 20, S.overlaySize, v => v + ' % of height');
+  }
+
+  function reloadVideo() { $('video').src = '/stream.mjpg?' + Date.now(); }
+
+  function wire() {
+    // live controls
+    const live = (id, key, conv, delay) => $(id).addEventListener('input', () => send({ [key]: conv($(id)) }, delay));
+    const num = el => Number(el.value), chk = el => el.checked, str = el => el.value;
+    live('zoom', 'zoom', num, 120); live('exposure', 'exposure', num, 120); live('focusDistance', 'focusDistance', num, 120);
+    live('jpegQuality', 'jpegQuality', num, 200); live('bitrateKbps', 'bitrateKbps', num, 300);
+    live('afMode', 'afMode', num); live('awbMode', 'awbMode', num); live('effect', 'effect', num); live('antibanding', 'antibanding', num);
+    live('torch', 'torch', chk); live('aeLock', 'aeLock', chk); live('awbLock', 'awbLock', chk); live('stabilization', 'stabilization', chk);
+    live('mirror', 'mirror', chk);
+    live('overlayText', 'overlayText', str, 400); live('overlayFont', 'overlayFont', str); live('overlayColor', 'overlayColor', str, 150);
+    live('overlayBold', 'overlayBold', chk); live('overlayItalic', 'overlayItalic', chk); live('overlaySize', 'overlaySize', num, 150);
+    // local value labels while dragging
+    for (const [id, v, f] of [['zoom','zoomVal',v=>Number(v).toFixed(1)+'x'],['jpegQuality','jpegVal',v=>v+' %'],['bitrateKbps','bitrateVal',v=>(v/1000).toFixed(2)+' Mbit/s'],['overlaySize','overlaySizeVal',v=>v+' % of height'],['focusDistance','focusVal',v=>Number(v).toFixed(1)+' dpt (0 = infinity)']])
+      $(id).addEventListener('input', () => { $(v).textContent = ' ' + f($(id).value); });
+    $('exposure').addEventListener('input', () => { $('exposureVal').textContent = ' ' + ($('exposure').value * curCam().exposure.step).toFixed(1) + ' EV'; });
+
+    // video group (restarts the camera, applied explicitly)
+    $('camera').addEventListener('change', () => { const c = camById($('camera').value); fillSizes(c, S.width, S.height, S.fps); });
+    $('size').addEventListener('change', () => fillFps(camById($('camera').value), $('size').value, Number($('fps').value)));
+    $('btnApplyVideo').addEventListener('click', async () => {
+      const [w, h] = $('size').value.split('x').map(Number);
+      const ok = await post({ cameraId: $('camera').value, width: w, height: h, fps: Number($('fps').value), rotation: Number($('rotation').value), audio: $('audio').checked });
+      if (ok) { fill(); msg('Applied - restarting camera...'); setTimeout(reloadVideo, 2500); }
+    });
+    $('btnFlip').addEventListener('click', async () => {
+      const cur = curCam();
+      const other = caps.cameras.find(c => c.facing !== cur.facing && c.facing !== 'external');
+      if (!other) { msg('This phone has no other camera'); return; }
+      if (await post({ cameraId: other.id })) { fill(); msg('Switching to ' + other.facing + ' camera...'); setTimeout(reloadVideo, 2500); }
+    });
+
+    // overlay position grid
+    for (const [k, label] of POS) {
+      const b = document.createElement('button'); b.dataset.pos = k; b.title = label; b.textContent = k === 'c' ? '\u25CF' : '\u25A0';
+      b.addEventListener('click', () => send({ overlayPos: k }));
+      $('posGrid').appendChild(b);
+    }
+
+    // toolbar
+    $('btnAudio').addEventListener('click', () => {
+      if (audioEl) { audioEl.pause(); audioEl.src = ''; audioEl = null; $('btnAudio').textContent = '\uD83D\uDD07 Audio off'; $('btnAudio').classList.remove('on'); return; }
+      audioEl = new Audio('/audio.wav?' + Date.now()); audioEl.play().catch(e => msg('Audio failed: ' + e));
+      $('btnAudio').textContent = '\uD83D\uDD0A Audio on'; $('btnAudio').classList.add('on');
+    });
+    $('btnSnap').addEventListener('click', () => window.open('/snapshot.jpg', '_blank'));
+    $('btnFull').addEventListener('click', () => { const w = $('videoWrap'); (w.requestFullscreen || w.webkitRequestFullscreen).call(w); });
+    $('btnReload').addEventListener('click', reloadVideo);
+  }
+
+  async function pollStatus() {
+    try {
+      const st = await (await fetch('/api/status')).json();
+      $('status').textContent = (st.streaming ? st.width + 'x' + st.height + ' @ ' + st.fps + ' fps' : 'camera starting...') +
+        '  |  viewers: ' + st.mjpegClients + ' MJPEG, ' + st.rtspClients + ' RTSP' + (st.error ? '  |  ' + st.error : '');
+    } catch (e) { $('status').textContent = 'offline'; }
+    setTimeout(pollStatus, 2000);
+  }
+
+  async function init() {
+    caps = await (await fetch('/api/capabilities')).json();
+    S = caps.settings;
+    const host = location.hostname;
+    $('urlRtsp').textContent = caps.rtspAvailable ? 'rtsp://' + host + ':' + caps.rtspPort + '/live' : '(H.264 encoder unavailable)';
+    $('urlMjpeg').textContent = location.origin + '/stream.mjpg';
+    $('urlSnap').textContent = location.origin + '/snapshot.jpg';
+    $('urlAudio').textContent = location.origin + '/audio.wav';
+    wire(); fill(); reloadVideo(); pollStatus();
+  }
+  init().catch(e => { $('status').textContent = 'failed to load: ' + e; });
+})();
+</script>
+</body>
+</html>
