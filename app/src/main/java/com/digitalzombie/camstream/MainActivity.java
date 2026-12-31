@@ -122,6 +122,7 @@ public class MainActivity extends Activity {
     private Switch httpsOnlySwitch;
     private Switch renewSwitch;
     private CheckBox stagingBox;
+    private CheckBox forgetBox;
     private EditText httpsPortEdit;
     private EditText domainEdit;
     private EditText kasUserEdit;
@@ -1231,6 +1232,9 @@ public class MainActivity extends Activity {
         renewSwitch = new Switch(this);
         renewSwitch.setText("Renew automatically");
         root.addView(renewSwitch);
+        forgetBox = new CheckBox(this);
+        forgetBox.setText("Delete the KAS password after the certificate was issued (renewals then need it again)");
+        root.addView(forgetBox);
         httpsOnlySwitch = new Switch(this);
         httpsOnlySwitch.setText("HTTPS only: turn plain HTTP off while a working certificate is installed");
         root.addView(httpsOnlySwitch);
@@ -1245,10 +1249,13 @@ public class MainActivity extends Activity {
         httpsOnlySwitch.setChecked(AppPrefs.httpsOnly(this));
         renewSwitch.setChecked(AppPrefs.certAutoRenew(this));
         stagingBox.setChecked(AppPrefs.acmeStaging(this));
+        forgetBox.setChecked(AppPrefs.kasForgetPassword(this));
         httpsPortEdit.setText(String.valueOf(AppPrefs.httpsPort(this)));
         domainEdit.setText(AppPrefs.certDomain(this));
         kasUserEdit.setText(AppPrefs.kasUser(this));
-        kasPassEdit.setText(AppPrefs.kasPassword(this));
+        kasPassEdit.setText(""); // never shown again; empty = keep the saved one
+        kasPassEdit.setHint(AppPrefs.hasKasPassword(this) ? "KAS password saved (encrypted) - leave empty to keep"
+                : "KAS password");
         emailEdit.setText(AppPrefs.acmeEmail(this));
         dnsWaitEdit.setText(String.valueOf(AppPrefs.dnsWaitSeconds(this)));
     }
@@ -1269,9 +1276,20 @@ public class MainActivity extends Activity {
         }
         AppPrefs.saveHttps(this, httpsSwitch.isChecked(), httpsOnlySwitch.isChecked(), port,
                 domainEdit.getText().toString().trim().toLowerCase(java.util.Locale.ROOT),
-                kasUserEdit.getText().toString().trim(), kasPassEdit.getText().toString(),
+                kasUserEdit.getText().toString().trim(),
                 emailEdit.getText().toString().trim(), stagingBox.isChecked(), renewSwitch.isChecked(),
-                Math.max(20, Math.min(600, wait)));
+                Math.max(20, Math.min(600, wait)), forgetBox.isChecked());
+        String password = kasPassEdit.getText().toString();
+        if (!password.isEmpty()) {
+            try {
+                AppPrefs.setKasPassword(this, password); // encrypted with the Android Keystore
+                kasPassEdit.setText("");
+                kasPassEdit.setHint("KAS password saved (encrypted) - leave empty to keep");
+            } catch (Exception e) {
+                toast("Could not store the password securely: " + e.getMessage());
+                return false;
+            }
+        }
         return true;
     }
 
@@ -1302,6 +1320,9 @@ public class MainActivity extends Activity {
                     .append("\nIssuer: ").append(info.issuer)
                     .append("\nValid until: ").append(info.notAfter);
             sb.append(CertManager.hasUsableCertificate(this) ? "" : "\n(not usable: expired or wrong domain)");
+        }
+        if (info != null && AppPrefs.httpsEnabled(this) && !AppPrefs.hasKasPassword(this) && CertManager.needsRenewal(this)) {
+            sb.append("\nRenewal is due: enter the KAS password and press \"Request / renew certificate\"");
         }
         String last = AppPrefs.certLastResult(this);
         if (!last.isEmpty()) sb.append("\nLast result: ").append(last);

@@ -222,6 +222,32 @@
       <table class="sessions" id="tlTable"></table>
       <div id="tlEmpty" class="val hidden">No timelapses yet.</div>
     </div>
+    <div class="card" id="cardHttps">
+      <h2>HTTPS (Let's Encrypt via All-Inkl KAS)</h2>
+      <div id="hWarn" class="warn hidden"></div>
+      <div id="hCert" class="val"></div>
+      <div class="row"><label>Enable HTTPS</label><input type="checkbox" id="hEnabled"></div>
+      <div class="row"><label>HTTPS port</label><input type="number" id="hPort" min="1024" max="65535"></div>
+      <div class="row"><label>Domain</label><input type="text" id="hDomain" placeholder="cam1.example.com" autocomplete="off"></div>
+      <div class="row"><label>KAS login</label><input type="text" id="hUser" placeholder="w01234567" autocomplete="off"></div>
+      <div class="row"><label>KAS password</label><input type="password" id="hPass" autocomplete="new-password"></div>
+      <div id="hPassNote" class="val"></div>
+      <div class="row"><label>E-mail</label><input type="text" id="hEmail" placeholder="optional, for expiry notices" autocomplete="off"></div>
+      <div class="row"><label>DNS wait (s)</label><input type="number" id="hWait" min="20" max="600"></div>
+      <div class="row"><label>Staging</label><label><input type="checkbox" id="hStaging"> Let's Encrypt test certificate (browsers will not trust it)</label></div>
+      <div class="row"><label>Auto-renew</label><input type="checkbox" id="hRenew"></div>
+      <div class="row"><label>Forget password</label><label><input type="checkbox" id="hForgetAfter"> delete the KAS password after the certificate was issued (renewals then need it again)</label></div>
+      <div id="hRenewWarn" class="warn hidden">The certificate needs renewing, but no KAS password is stored: enter it above and press "Request / renew certificate".</div>
+      <div class="row"><label>HTTPS only</label><label><input type="checkbox" id="hOnly"> turn plain HTTP off while a working certificate is installed</label></div>
+      <div class="toolbar">
+        <button class="primary" id="hSave">Save HTTPS settings</button>
+        <button id="hRequest">Request / renew certificate</button>
+        <button id="hForget" class="hidden">Forget KAS password</button>
+      </div>
+      <div id="hStatus" class="val"></div>
+      <pre id="hLog" class="hidden" style="height:140px"></pre>
+    </div>
+
   </aside>
 </main>
 
@@ -604,6 +630,73 @@
     mPoll();
   }
 
+  // ------------------------------------------------------------------ HTTPS settings
+  let H = null, hDirty = false;
+  const H_FIELDS = [['hEnabled', 'enabled', 'bool'], ['hPort', 'port', 'int'], ['hDomain', 'domain', 'str'], ['hUser', 'kasUser', 'str'],
+    ['hEmail', 'email', 'str'], ['hWait', 'dnsWait', 'int'], ['hStaging', 'staging', 'bool'], ['hRenew', 'autoRenew', 'bool'], ['hOnly', 'httpsOnly', 'bool'], ['hForgetAfter', 'forgetPassword', 'bool']];
+
+  async function hPost(body) {
+    try {
+      const r = await fetch('/api/https', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const j = await r.json();
+      if (!r.ok) { msg(j.error || 'Error ' + r.status); return false; }
+      H = j; hRender(true); return true;
+    } catch (e) { msg('Request failed: ' + e); return false; }
+  }
+
+  function hRender(force) {
+    if (!H) return;
+    if (force || !hDirty) {
+      for (const [id, key, type] of H_FIELDS) { const el = $(id); if (type === 'bool') el.checked = H[key]; else el.value = H[key]; }
+      if (force) { $('hPass').value = ''; hDirty = false; }
+    }
+    $('hPass').disabled = !H.webPasswordSet;
+    $('hPass').placeholder = H.kasPasswordSet ? 'saved - leave empty to keep' : '';
+    $('hPassNote').textContent = !H.webPasswordSet
+      ? 'The KAS password can only be entered here once a web password is set in the app (the password is sent to the phone, so the page must be protected). You can also enter it in the app.'
+      : H.kasPasswordSet ? 'The password is stored encrypted (Android Keystore) and is never shown or sent back.' : 'The password is stored encrypted (Android Keystore) and is never shown or sent back.';
+    $('hForget').classList.toggle('hidden', !H.kasPasswordSet);
+    $('hRenewWarn').classList.toggle('hidden', !H.renewalNeedsPassword);
+
+    const warn = $('hWarn');
+    if (location.protocol === 'http:') {
+      warn.textContent = 'This page was loaded over plain HTTP: everything you type here (including the KAS password) crosses your network unencrypted. Use the app for the first setup, or open this page over HTTPS once the certificate works.';
+      warn.classList.remove('hidden');
+    } else warn.classList.add('hidden');
+
+    const c = H.cert;
+    $('hCert').textContent = c ? 'Certificate: ' + (c.names[0] || '?') + ' | issuer: ' + c.issuer + ' | valid until ' + new Date(c.notAfter).toLocaleDateString() + (c.usable ? '' : ' (not usable: expired or wrong domain)') + (H.active ? ' | HTTPS server running' : '')
+      : 'No certificate installed';
+    $('hStatus').textContent = (H.busy ? 'Requesting certificate - this takes a couple of minutes...' : '') + (H.lastResult ? (H.busy ? '  |  ' : '') + 'Last result: ' + H.lastResult : '');
+    $('hRequest').disabled = H.busy;
+    const log = $('hLog'); log.classList.toggle('hidden', !(H.busy || (H.log && H.log.length)));
+    log.textContent = (H.log || []).join('\n'); log.scrollTop = log.scrollHeight;
+  }
+
+  function hForm() {
+    const o = { action: 'config' };
+    for (const [id, key, type] of H_FIELDS) { const el = $(id); o[key] = type === 'bool' ? el.checked : type === 'int' ? Number(el.value) : el.value; }
+    if ($('hPass').value) o.kasPassword = $('hPass').value;
+    return o;
+  }
+
+  async function hPoll() {
+    try { H = await (await fetch('/api/https')).json(); hRender(false); } catch (e) { /* offline */ }
+    setTimeout(hPoll, 3000);
+  }
+
+  function wireHttps() {
+    for (const [id] of H_FIELDS.concat([['hPass']])) $(id).addEventListener('input', () => { hDirty = true; });
+    for (const [id] of H_FIELDS) $(id).addEventListener('change', () => { hDirty = true; });
+    $('hSave').addEventListener('click', async () => { if (await hPost(hForm())) msg('HTTPS settings saved'); });
+    $('hRequest').addEventListener('click', async () => {
+      if (hDirty && !(await hPost(hForm()))) return;
+      await hPost({ action: 'request' });
+    });
+    $('hForget').addEventListener('click', async () => { if (confirm('Forget the saved KAS password?')) await hPost({ action: 'forgetpassword' }); });
+    hPoll();
+  }
+
   function wire() {
     $('titleInput').addEventListener('input', () => {
       const t = $('titleInput').value.trim();
@@ -612,6 +705,7 @@
     });
     wireTimelapse();
     wireMotion();
+    wireHttps();
     // live controls
     const live = (id, key, conv, delay) => $(id).addEventListener('input', () => send({ [key]: conv($(id)) }, delay));
     const num = el => Number(el.value), chk = el => el.checked, str = el => el.value;

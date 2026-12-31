@@ -193,7 +193,12 @@ final class CertManager {
             if (domain.isEmpty() || !domain.matches("[a-z0-9]([a-z0-9.-]*[a-z0-9])?")) {
                 throw new IllegalArgumentException("Enter the domain name for the certificate");
             }
-            if (user.isEmpty() || pass.isEmpty()) throw new IllegalArgumentException("Enter the KAS login and password");
+            if (user.isEmpty()) throw new IllegalArgumentException("Enter the KAS login");
+            if (pass.isEmpty()) {
+                throw new IllegalArgumentException(AppPrefs.hasKasPassword(c)
+                        ? "The saved KAS password cannot be decrypted right now (is the phone still locked after a reboot?)"
+                        : "Enter the KAS password");
+            }
 
             boolean staging = AppPrefs.acmeStaging(c);
             log("Requesting a " + (staging ? "STAGING (untrusted) " : "") + "certificate for " + domain);
@@ -216,6 +221,10 @@ final class CertManager {
             writeAtomically(new File(dir(c), "chain.pem"), r.chainPem.getBytes(StandardCharsets.US_ASCII));
             Info i = info(c);
             String msg = "Certificate installed, valid until " + (i == null ? "?" : i.notAfter);
+            if (AppPrefs.kasForgetPassword(c)) {
+                AppPrefs.setKasPassword(c, ""); // only after success, so a failed attempt can be retried
+                msg += ". The KAS password was deleted as requested - enter it again to renew";
+            }
             log(msg);
             AppPrefs.setCertLastResult(c, msg);
             Listener l = listener;

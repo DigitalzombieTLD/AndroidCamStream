@@ -27,6 +27,12 @@ interface StreamBackend {
     /** Timelapse sessions on disk, or null if storage is unavailable. */
     TimelapseStore timelapseStore();
 
+    /** HTTPS / certificate settings and status. The KAS password is never included (only whether one is set). */
+    String httpsJson();
+
+    /** config | request | forgetpassword; returns the new {@link #httpsJson()}. */
+    String httpsAction(String json) throws Exception;
+
     /** Motion detection status, per-camera configuration and recorded clips. */
     String motionJson();
 

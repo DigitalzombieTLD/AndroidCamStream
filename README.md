@@ -51,10 +51,16 @@ For phones that must come back **without anyone touching them after a reboot**: 
 Android does not let normal apps listen on ports below 1024, so HTTP stays on 8080 and HTTPS uses 8443 (both configurable).
 
 1. Create a DNS name for the phone (e.g. `cam1.example.com`) in your All-Inkl account and point it at the phone's **LAN** address. The phone does not have to be reachable from the internet.
-2. In the app: *HTTPS* section -> enter the domain, your KAS login and password (the account needs KAS API access and DNS permissions), optionally an e-mail address -> **Save**, then **Request / renew certificate**. It takes about two minutes (the DNS wait is adjustable).
+2. Enter the domain, your KAS login and password (the account needs KAS API access and DNS permissions) and optionally an e-mail address, either in the app (*HTTPS* section) or in the web interface (*HTTPS* card) -> **Save**, then **Request / renew certificate**. It takes about two minutes (the DNS wait is adjustable). Try *staging* first to avoid Let's Encrypt rate limits.
 3. Open `https://cam1.example.com:8443/`.
 
-How it works: the app contains a small ACME client (certbot itself is Python and cannot run on Android) and a Java port of the KAS client from [mobilandi/certbot-dns-kas](https://github.com/mobilandi/certbot-dns-kas) (MIT, (c) 2025 Andreas Biesel). It creates and removes the `_acme-challenge` TXT record through the KAS API. Certificates are renewed automatically 30 days before they expire. The KAS password is stored in the app's private storage in plain text, so use a dedicated KAS login if you can. Try *staging* first to avoid Let's Encrypt rate limits.
+How it works: the app contains a small ACME client (certbot itself is Python and cannot run on Android) and a Java port of the KAS client from [mobilandi/certbot-dns-kas](https://github.com/mobilandi/certbot-dns-kas) (MIT, (c) 2025 Andreas Biesel). It creates and removes the `_acme-challenge` TXT record through the KAS API. Certificates are renewed automatically 30 days before they expire.
+
+**The KAS password**
+* It is stored **encrypted** with a non-exportable key in the Android Keystore (AES-GCM, hardware-backed on most phones), never in clear text. It cannot be read from a backup, a copied settings file or `adb pull`, and it is never shown again or sent back to the web interface (only "saved" is).
+* In the web interface the password can only be entered once a **web password** is set in the app, because it travels to the phone. The page warns when it is loaded over plain HTTP: for the first setup prefer the app, afterwards open the page over HTTPS.
+* *Delete the KAS password after the certificate was issued* removes it after the first successful request. Nothing sensitive is then left on the phone, but renewals (every ~60 days) need the password again; the web interface and the app point this out when a renewal is due. *Forget KAS password* removes it at any time.
+* Limits: someone with root access to a running phone can still use the app's key. Use a dedicated KAS login if you can, and note that KAS accounts with two-factor authentication cannot be used for unattended requests. After a reboot the Keystore may not be usable until the phone is unlocked once; renewals simply wait until it is.
 
 **HTTPS only** turns the plain HTTP server off while a usable certificate is installed and the HTTPS server is running. If the certificate is missing, expired or HTTPS fails to start, plain HTTP comes back automatically so you cannot lock yourself out.
 
@@ -94,6 +100,7 @@ GET  /api/overlay?text=  set the overlay text (stream + timelapse); also stream=
 GET/POST /api/timelapse  timelapse status, settings, sessions (start | stop | config | delete | rename)
 GET/POST /api/motion     motion status, per-camera settings, clips (config | secondary | simulate | testsms | testurl | delete | clearlog)
 GET  /api/motion/log     the motion log as plain text
+GET/POST /api/https      HTTPS / certificate settings and status (config | request | forgetpassword); the KAS password is write-only
 ```
 
 ## Limitations

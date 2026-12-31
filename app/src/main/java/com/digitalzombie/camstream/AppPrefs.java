@@ -80,8 +80,40 @@ final class AppPrefs {
         return sp(c).getString("kasUser", "");
     }
 
+    /**
+     * The KAS password, decrypted from the Android Keystore ("" if none is stored or it cannot be decrypted, e.g.
+     * before the first unlock after a reboot). A clear-text value saved by an older version is migrated on first use.
+     */
     static String kasPassword(Context c) {
-        return sp(c).getString("kasPassword", "");
+        SharedPreferences p = sp(c);
+        String legacy = p.getString("kasPassword", "");
+        if (!legacy.isEmpty()) {
+            try {
+                setKasPassword(c, legacy); // encrypts and removes the clear-text copy
+            } catch (Exception e) {
+                Log.w("AppPrefs", "cannot migrate the KAS password", e);
+                return legacy;
+            }
+            return legacy;
+        }
+        String plain = SecretStore.decrypt(p.getString("kasPasswordEnc", ""));
+        return plain == null ? "" : plain;
+    }
+
+    static boolean hasKasPassword(Context c) {
+        SharedPreferences p = sp(c);
+        return !p.getString("kasPasswordEnc", "").isEmpty() || !p.getString("kasPassword", "").isEmpty();
+    }
+
+    /** @throws Exception if the Keystore is not usable; nothing is stored then (never falls back to clear text) */
+    static void setKasPassword(Context c, String password) throws Exception {
+        SharedPreferences.Editor e = sp(c).edit();
+        if (password == null || password.isEmpty()) {
+            e.remove("kasPasswordEnc");
+        } else {
+            e.putString("kasPasswordEnc", SecretStore.encrypt(password));
+        }
+        e.remove("kasPassword").apply();
     }
 
     static String acmeEmail(Context c) {
@@ -100,10 +132,17 @@ final class AppPrefs {
         return sp(c).getInt("dnsWaitSeconds", 90);
     }
 
+    /** Delete the KAS password once a certificate was issued (renewals then need it entered again). */
+    static boolean kasForgetPassword(Context c) {
+        return sp(c).getBoolean("kasForgetPassword", false);
+    }
+
+    /** Saves everything except the KAS password, which has its own (encrypted) setter. */
     static void saveHttps(Context c, boolean enabled, boolean only, int port, String domain, String kasUser,
-                          String kasPassword, String email, boolean staging, boolean autoRenew, int dnsWait) {
+                          String email, boolean staging, boolean autoRenew, int dnsWait, boolean forgetPassword) {
         sp(c).edit().putBoolean("httpsEnabled", enabled).putBoolean("httpsOnly", only).putInt("httpsPort", port)
-                .putString("certDomain", domain).putString("kasUser", kasUser).putString("kasPassword", kasPassword)
+                .putBoolean("kasForgetPassword", forgetPassword)
+                .putString("certDomain", domain).putString("kasUser", kasUser)
                 .putString("acmeEmail", email).putBoolean("acmeStaging", staging)
                 .putBoolean("certAutoRenew", autoRenew).putInt("dnsWaitSeconds", dnsWait).apply();
     }

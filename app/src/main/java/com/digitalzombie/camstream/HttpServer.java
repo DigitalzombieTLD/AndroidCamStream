@@ -162,6 +162,25 @@ final class HttpServer {
             } catch (Exception e) {
                 respondJson(out, 400, "{\"error\":" + org.json.JSONObject.quote(String.valueOf(e.getMessage())) + "}");
             }
+        } else if (get && path.equals("/api/https")) {
+            respondJson(out, 200, backend.httpsJson());
+        } else if (req.method.equals("POST") && path.equals("/api/https")) {
+            if (!isJson(req)) {
+                respondJson(out, 415, "{\"error\":\"Content-Type must be application/json\"}");
+                return;
+            }
+            String body = new String(req.body, StandardCharsets.UTF_8);
+            try {
+                org.json.JSONObject o = new org.json.JSONObject(body);
+                // The KAS password may only be changed from the web when the interface itself is password protected.
+                if (!o.optString("kasPassword", "").isEmpty() && !auth.enabled()) {
+                    respondJson(out, 403, "{\"error\":\"Set a web password in the app first, then the KAS password can be entered here\"}");
+                    return;
+                }
+                respondJson(out, 200, backend.httpsAction(body));
+            } catch (Exception e) {
+                respondJson(out, 400, "{\"error\":" + org.json.JSONObject.quote(String.valueOf(e.getMessage())) + "}");
+            }
         } else if (get && path.equals("/api/motion/log")) {
             respond(out, 200, "text/plain; charset=utf-8", backend.motionLogText().getBytes(StandardCharsets.UTF_8),
                     "Cache-Control: no-store\r\n");
@@ -450,6 +469,7 @@ final class HttpServer {
             case 404: return "Not Found";
             case 204: return "No Content";
             case 206: return "Partial Content";
+            case 403: return "Forbidden";
             case 415: return "Unsupported Media Type";
             case 416: return "Range Not Satisfiable";
             case 503: return "Service Unavailable";

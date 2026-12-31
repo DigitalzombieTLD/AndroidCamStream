@@ -478,10 +478,90 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         }
         if (AppPrefs.certAutoRenew(this) && now - lastRenewAttemptMs > 6 * 3600 * 1000L && !CertManager.isBusy()
                 && CertManager.needsRenewal(this) && !AppPrefs.certDomain(this).isEmpty()
-                && !AppPrefs.kasUser(this).isEmpty()) {
+                && !AppPrefs.kasUser(this).isEmpty() && AppPrefs.hasKasPassword(this)) {
             lastRenewAttemptMs = now;
             CertManager.requestAsync(this, null);
         }
+    }
+
+    // ------------------------------------------------------------------ HTTPS settings (web UI)
+
+    @Override
+    public String httpsJson() {
+        try {
+            JSONObject o = new JSONObject()
+                    .put("enabled", AppPrefs.httpsEnabled(this))
+                    .put("httpsOnly", AppPrefs.httpsOnly(this))
+                    .put("port", AppPrefs.httpsPort(this))
+                    .put("domain", AppPrefs.certDomain(this))
+                    .put("kasUser", AppPrefs.kasUser(this))
+                    .put("kasPasswordSet", AppPrefs.hasKasPassword(this))
+                    .put("email", AppPrefs.acmeEmail(this))
+                    .put("staging", AppPrefs.acmeStaging(this))
+                    .put("autoRenew", AppPrefs.certAutoRenew(this))
+                    .put("forgetPassword", AppPrefs.kasForgetPassword(this))
+                    .put("renewalNeedsPassword", AppPrefs.httpsEnabled(this) && !AppPrefs.hasKasPassword(this)
+                            && !AppPrefs.certDomain(this).isEmpty() && CertManager.needsRenewal(this))
+                    .put("dnsWait", AppPrefs.dnsWaitSeconds(this))
+                    .put("active", https != null)
+                    .put("busy", CertManager.isBusy())
+                    .put("lastResult", AppPrefs.certLastResult(this))
+                    .put("webPasswordSet", auth.enabled())
+                    .put("log", new JSONArray(CertManager.logLines()));
+            CertManager.Info i = CertManager.info(this);
+            if (i != null) {
+                o.put("cert", new JSONObject()
+                        .put("names", new JSONArray(i.names))
+                        .put("issuer", i.issuer)
+                        .put("notBefore", i.notBefore.getTime())
+                        .put("notAfter", i.notAfter.getTime())
+                        .put("usable", CertManager.hasUsableCertificate(this)));
+            }
+            return o.toString();
+        } catch (JSONException e) {
+            return "{}";
+        }
+    }
+
+    @Override
+    public String httpsAction(String json) throws Exception {
+        JSONObject req = new JSONObject(json);
+        String action = req.optString("action");
+        switch (action) {
+            case "config": {
+                boolean enabled = req.optBoolean("enabled", AppPrefs.httpsEnabled(this));
+                boolean only = req.optBoolean("httpsOnly", AppPrefs.httpsOnly(this));
+                int port = req.optInt("port", AppPrefs.httpsPort(this));
+                String domain = req.optString("domain", AppPrefs.certDomain(this)).trim().toLowerCase(java.util.Locale.ROOT);
+                int wait = Math.max(20, Math.min(600, req.optInt("dnsWait", AppPrefs.dnsWaitSeconds(this))));
+                if (port < 1024 || port > 65535 || port == AppPrefs.httpPort(this) || port == AppPrefs.rtspPort(this)) {
+                    throw new IllegalArgumentException("HTTPS port must be 1024-65535 and differ from the HTTP and RTSP ports");
+                }
+                if (!domain.isEmpty() && !domain.matches("[a-z0-9]([a-z0-9.-]*[a-z0-9])?")) {
+                    throw new IllegalArgumentException("Invalid domain name");
+                }
+                String password = req.optString("kasPassword", "");
+                if (!password.isEmpty()) AppPrefs.setKasPassword(this, password); // encrypted; "" would keep the old one
+                AppPrefs.saveHttps(this, enabled, only, port, domain,
+                        req.optString("kasUser", AppPrefs.kasUser(this)).trim(),
+                        req.optString("email", AppPrefs.acmeEmail(this)).trim(),
+                        req.optBoolean("staging", AppPrefs.acmeStaging(this)),
+                        req.optBoolean("autoRenew", AppPrefs.certAutoRenew(this)), wait,
+                        req.optBoolean("forgetPassword", AppPrefs.kasForgetPassword(this)));
+                reloadWebServers();
+                break;
+            }
+            case "request":
+                if (CertManager.isBusy()) throw new IllegalStateException("A certificate request is already running");
+                CertManager.requestAsync(this, null);
+                break;
+            case "forgetpassword":
+                AppPrefs.setKasPassword(this, "");
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown action '" + action + "'");
+        }
+        return httpsJson();
     }
 
     // ------------------------------------------------------------------ motion detection
