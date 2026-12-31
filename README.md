@@ -28,6 +28,8 @@ Controls the camera does not support are hidden automatically. Frame rates are l
 
 CI builds a debug APK on every push: GitHub -> *Actions* -> *Build APK* -> artifact `AndroidCamStream-debug`. Install it on the phone (allow "unknown sources").
 
+Every build is signed with the same key (`app/camstream.keystore`, public on purpose: this is a personal sideloaded app), so a new APK installs over the previous one and keeps your settings. If Android says "app not installed", the installed version was signed with a different key (builds before this change used a random one per build): uninstall it once, then install.
+
 Local build (JDK 17 + Android SDK):
 
 ```

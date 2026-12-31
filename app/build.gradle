@@ -14,9 +14,25 @@ android {
         versionName '1.0.0'
     }
 
+    // A fixed key, so every build (local or GitHub Actions) can be installed over the previous one. Without it each
+    // build gets a random debug key and Android refuses the update ("app not installed"). The password is public on
+    // purpose: this is a personal sideloaded app, not a store release.
+    signingConfigs {
+        camstream {
+            storeFile file('camstream.keystore')
+            storePassword 'camstream'
+            keyAlias 'camstream'
+            keyPassword 'camstream'
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.camstream
+        }
         release {
             minifyEnabled false
+            signingConfig signingConfigs.camstream
         }
     }
 
