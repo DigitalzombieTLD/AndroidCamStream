@@ -46,6 +46,9 @@ final class RtspServer {
 
         String title();
 
+        /** False while streaming is switched off: no new sessions. */
+        boolean streamingEnabled();
+
         boolean hasAudio();
 
         int audioSampleRate();
@@ -578,6 +581,10 @@ final class RtspServer {
                             null);
                     break;
                 case "DESCRIBE": {
+                    if (!media.streamingEnabled()) {
+                        reply(cseq, 503, "Service Unavailable", "", null);
+                        break;
+                    }
                     media.awaitVideoConfig(5000);
                     if (media.sps() == null) {
                         reply(cseq, 503, "Service Unavailable", "", null);

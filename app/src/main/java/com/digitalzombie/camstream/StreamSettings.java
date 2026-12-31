@@ -20,7 +20,11 @@ final class StreamSettings {
 
     /** Changing one of these requires reopening camera / encoders. */
     static final Set<String> RESTART_KEYS = new HashSet<>(Arrays.asList(
-            "cameraId", "width", "height", "fps", "rotation", "audio"));
+            "cameraId", "width", "height", "fps", "rotation", "audio", "streaming"));
+
+    // Video/audio streaming (MJPEG, RTSP, audio). Off = the camera is released unless a timelapse or motion
+    // detection needs it; the web interface keeps running either way.
+    boolean streaming = true;
 
     // capture
     String cameraId = "";
@@ -82,6 +86,7 @@ final class StreamSettings {
     JSONObject toJson() {
         try {
             JSONObject o = new JSONObject();
+            o.put("streaming", streaming);
             o.put("cameraId", cameraId);
             o.put("width", width);
             o.put("height", height);
@@ -124,6 +129,7 @@ final class StreamSettings {
      */
     Set<String> merge(JSONObject p) throws JSONException {
         JSONObject before = toJson();
+        if (p.has("streaming")) streaming = p.getBoolean("streaming");
         if (p.has("cameraId")) cameraId = p.getString("cameraId");
         if (p.has("width")) width = p.getInt("width");
         if (p.has("height")) height = p.getInt("height");

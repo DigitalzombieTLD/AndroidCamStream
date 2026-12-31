@@ -15,6 +15,9 @@ interface StreamBackend {
 
     JpegHub jpeg();
 
+    /** False while video/audio streaming is switched off (the web interface keeps working). */
+    boolean streamingEnabled();
+
     /** Null while audio is disabled or not running. */
     AudioHub audio();
 

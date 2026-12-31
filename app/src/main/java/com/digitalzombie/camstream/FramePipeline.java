@@ -86,9 +86,10 @@ final class FramePipeline {
         framesIn++;
         updateFps();
         if (motion != null) motion.analyze(image); // cheap: looks at the luma plane only, at most 5 times a second
-        boolean needJpeg = jpegHub.wantsFrames();
+        boolean streaming = settings.streaming;
+        boolean needJpeg = streaming && jpegHub.wantsFrames();
         boolean needVideo = encoder != null
-                && (rtsp.wantsVideo() || !encoder.hasConfig() || (motion != null && motion.needsEncoder()));
+                && ((streaming && (rtsp.wantsVideo() || !encoder.hasConfig())) || (motion != null && motion.needsEncoder()));
         boolean needTimelapse = timelapse != null && timelapse.due();
         boolean needMotionTimelapse = motion != null && motion.timelapse().due();
         if (!needJpeg && !needVideo && !needTimelapse && !needMotionTimelapse) return;

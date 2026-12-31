@@ -200,7 +200,8 @@ public class StreamService extends Service implements StreamBackend, CameraContr
 
         Notification.Builder b = new Notification.Builder(this, CHANNEL);
         b.setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(settings.title + " is streaming")
+                .setContentTitle(settings.streaming ? settings.title + " is streaming"
+                        : settings.title + " (streaming off)")
                 .setContentText(text)
                 .setContentIntent(openPi)
                 .setOngoing(true)
@@ -236,28 +237,15 @@ public class StreamService extends Service implements StreamBackend, CameraContr
 
     // ------------------------------------------------------------------ start / stop (worker thread)
 
+    /**
+     * Brings the service up. The web interface (HTTP/HTTPS) and the RTSP listener come first and do not depend on the
+     * camera in any way: no camera permission, a busy camera or switched-off streaming never takes them down.
+     */
     private void startStreaming() {
         if (destroyed) return;
         acquireLocks();
         try {
-            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                throw new IllegalStateException("Camera permission missing - open the app once");
-            }
-            cams = CameraCaps.readAll(this);
-            if (cams.isEmpty()) throw new IllegalStateException("No usable camera found");
-            synchronized (lock) {
-                settings = AppPrefs.loadSettings(this);
-                settings.sanitize(cams);
-                AppPrefs.saveSettings(this, settings);
-            }
-            JSONObject caps = new JSONObject();
-            JSONArray arr = new JSONArray();
-            for (CameraCaps c : cams) arr.put(c.toJson());
-            caps.put("cameras", arr);
-            caps.put("fonts", new JSONArray(StreamSettings.OVERLAY_FONTS));
-            caps.put("positions", new JSONArray(StreamSettings.OVERLAY_POSITIONS));
-            capabilitiesCache = caps.toString();
-
+            loadCameras();
             auth.set(AppPrefs.user(this), AppPrefs.password(this));
             motionStore().deletePartFiles(); // unfinished clips from before a crash are not playable
             startWebServers();
@@ -265,18 +253,19 @@ public class StreamService extends Service implements StreamBackend, CameraContr
                 rtsp = new RtspServer(AppPrefs.rtspPort(this), auth, media);
                 rtsp.start();
             }
-            camera = new CameraController(this, this);
-            startCapture();
-            syncTimelapse();
-            error = "";
+            if (camera == null) camera = new CameraController(this, this);
             startedAtMs = System.currentTimeMillis();
-            worker.postDelayed(tick, 5000);
+            error = "";
         } catch (Exception e) {
-            Log.e(TAG, "start failed", e);
+            Log.e(TAG, "web server start failed", e);
             error = String.valueOf(e.getMessage());
-            // retry: the camera may be busy, the network not up yet, or the permission not granted yet
-            if (!destroyed) worker.postDelayed(this::retryStart, 5000);
+            if (!destroyed) worker.postDelayed(this::retryStart, 5000); // e.g. the port is still in use
+            updateNotification();
+            return;
         }
+        syncTimelapse(); // a timelapse that was running before a restart continues
+        reconcileCapture(true); // opens the camera only if streaming, a timelapse or motion detection needs it
+        worker.postDelayed(tick, 5000);
         updateNotification();
     }
 
@@ -286,6 +275,101 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         startStreaming();
     }
 
+    /** Reads the camera list and the settings (needs no permission); also fills the capabilities for the web UI. */
+    private void loadCameras() throws Exception {
+        cams = CameraCaps.readAll(this);
+        synchronized (lock) {
+            settings = AppPrefs.loadSettings(this);
+            settings.sanitize(cams);
+            if (!cams.isEmpty()) AppPrefs.saveSettings(this, settings);
+        }
+        JSONObject caps = new JSONObject();
+        JSONArray arr = new JSONArray();
+        for (CameraCaps c : cams) arr.put(c.toJson());
+        caps.put("cameras", arr);
+        caps.put("fonts", new JSONArray(StreamSettings.OVERLAY_FONTS));
+        caps.put("positions", new JSONArray(StreamSettings.OVERLAY_POSITIONS));
+        capabilitiesCache = caps.toString();
+    }
+
+    // ------------------------------------------------------------------ what keeps the camera on
+
+    /** A second camera is configured AND could actually run (so it never keeps the main camera on for nothing). */
+    private boolean secondaryWanted(StreamSettings s) {
+        String want = AppPrefs.motionSecondary(this);
+        if (want.isEmpty() || want.equals(s.cameraId) || !AppPrefs.motionConfig(this, want).enabled) return false;
+        boolean exists = false;
+        if (cams != null) for (CameraCaps c : cams) if (c.id.equals(want)) exists = true;
+        if (!exists) return false;
+        if (!AppPrefs.concurrentUnsupported(this, s.cameraId + "+" + want).isEmpty()) return false;
+        return !Boolean.FALSE.equals(CameraCaps.supportsConcurrent(this, s.cameraId, want));
+    }
+
+    private boolean clipsWanted(StreamSettings s) {
+        MotionConfig pm = AppPrefs.motionConfig(this, s.cameraId);
+        boolean secondaryClips = secondaryWanted(s) && AppPrefs.motionConfig(this, AppPrefs.motionSecondary(this)).clipEnabled;
+        return (pm.enabled && pm.clipEnabled) || secondaryClips;
+    }
+
+    /** The camera stays on for the stream, a running timelapse, or motion detection - otherwise it is released. */
+    private boolean cameraNeeded(StreamSettings s) {
+        return CapturePlan.cameraNeeded(s.streaming, AppPrefs.timelapseActive(this),
+                AppPrefs.motionConfig(this, s.cameraId).enabled, secondaryWanted(s));
+    }
+
+    private String captureSignature(StreamSettings s) {
+        boolean clips = clipsWanted(s);
+        return s.cameraId + "|" + s.width + "x" + s.height + "@" + s.fps + "|r" + s.rotation + "|a" + s.audio
+                + "|s" + s.streaming + "|enc" + CapturePlan.encoderNeeded(s.streaming, clips)
+                + "|mic" + CapturePlan.microphoneNeeded(s.audio, s.streaming, clips);
+    }
+
+    private String captureSig = "";
+    private boolean captureOk = true;
+
+    /**
+     * Makes the running capture match what is needed right now. Cheap when nothing changed, so it is also called on
+     * every tick (that is what retries a camera that was busy or whose permission was just granted).
+     */
+    private long lastCameraListMs;
+
+    private void reconcileCapture(boolean force) {
+        if (destroyed || camera == null) return;
+        long nowMs = System.currentTimeMillis();
+        if ((cams == null || cams.isEmpty()) && nowMs - lastCameraListMs > 5000) {
+            lastCameraListMs = nowMs; // the camera service may not have been ready yet (boot): look again
+            try {
+                loadCameras();
+            } catch (Exception e) {
+                Log.w(TAG, "camera list unavailable", e);
+            }
+        }
+        StreamSettings s = currentSettings();
+        boolean need = cameraNeeded(s) && cams != null && !cams.isEmpty();
+        String sig = need ? captureSignature(s) : "";
+        if (!force && sig.equals(captureSig) && (captureOk || !need)) return;
+        try {
+            if (!need) {
+                stopCapture(); // nothing needs the camera: release it (and the microphone and encoders) to save battery
+                captureSig = "";
+                captureOk = true;
+                error = cams != null && cams.isEmpty() ? "No usable camera found" : "";
+                updateNotification();
+                return;
+            }
+            error = ""; // set again below if this attempt has a problem (permission, audio, encoder, ...)
+            startCapture();
+            captureSig = sig;
+            captureOk = true;
+        } catch (Exception e) {
+            Log.w(TAG, "capture start failed", e);
+            captureSig = "";
+            captureOk = false;
+            error = String.valueOf(e.getMessage());
+        }
+        updateNotification();
+    }
+
     /** (Re)creates encoders, audio capture, pipeline and opens the camera with the current settings. */
     private void startCapture() throws Exception {
         stopCapture();
@@ -293,13 +377,21 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         synchronized (lock) {
             s = settings.copy();
         }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            throw new IllegalStateException("Camera permission missing - open the app once");
+        }
+        if (cams == null || cams.isEmpty()) throw new IllegalStateException("No usable camera found");
         boolean swap = s.rotation == 90 || s.rotation == 270;
         int ow = swap ? s.height : s.width;
         int oh = swap ? s.width : s.height;
+        boolean stream = s.streaming;
+        boolean clips = clipsWanted(s);
 
-        if (s.audio && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+        // microphone and encoders only run for the stream or for motion clips
+        if (CapturePlan.microphoneNeeded(s.audio, stream, clips)
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             try {
-                audioHub = new AudioHub(AudioCapture.SAMPLE_RATE, AudioCapture.CHANNELS);
+                audioHub = stream ? new AudioHub(AudioCapture.SAMPLE_RATE, AudioCapture.CHANNELS) : null;
                 aac = new AacEncoder(AudioCapture.SAMPLE_RATE, AudioCapture.CHANNELS, 128000,
                         (d, o, l, pts) -> {
                             RtspServer r = rtsp;
@@ -319,7 +411,7 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             }
         }
 
-        try {
+        if (CapturePlan.encoderNeeded(stream, clips)) try {
             h264 = new H264Encoder(ow, oh, s.fps, s.bitrateKbps, (d, o, l, pts, key) -> {
                 RtspServer r = rtsp;
                 if (r != null) r.sendVideo(d, o, l, pts);
@@ -328,7 +420,7 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             });
             h264.start();
         } catch (Exception e) {
-            Log.w(TAG, "H.264 encoder unavailable - RTSP disabled", e);
+            Log.w(TAG, "H.264 encoder unavailable - RTSP and clips disabled", e);
             error = "H.264: " + e.getMessage();
             if (h264 != null) h264.stop();
             h264 = null;
@@ -609,6 +701,7 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         AppPrefs.setConcurrentUnsupported(this, mainId + "+" + otherId, why);
         secondaryState = "not supported: " + why;
         motionLog().add("[system] Second camera disabled: " + why);
+        reconcileCapture(false); // the main camera may no longer be needed
     }
 
     /** Starts, probes or stops the second (motion-only) camera. Runs on the worker thread. */
@@ -743,7 +836,10 @@ public class StreamService extends Service implements StreamBackend, CameraContr
                 }
                 MotionEngine e = engineFor(id);
                 if (e != null) e.setConfig(cfg);
-                worker.post(this::updateSecondary);
+                worker.post(() -> {
+                    reconcileCapture(false);
+                    updateSecondary();
+                });
                 break;
             }
             case "secondary": {
@@ -751,7 +847,10 @@ public class StreamService extends Service implements StreamBackend, CameraContr
                 if (!id.isEmpty()) requireCamera(id);
                 AppPrefs.setMotionSecondary(this, id);
                 for (CameraCaps c : cams) AppPrefs.setConcurrentUnsupported(this, currentSettings().cameraId + "+" + c.id, "");
-                worker.post(this::updateSecondary);
+                worker.post(() -> {
+                    reconcileCapture(false);
+                    updateSecondary();
+                });
                 break;
             }
             case "retrysecondary":
@@ -865,12 +964,14 @@ public class StreamService extends Service implements StreamBackend, CameraContr
                     lastCertCheckMs = now;
                     certMaintenance(now);
                 }
-                updateSecondary();
                 AudioCapture ac = audioCapture;
                 if (ac != null && !ac.isRunning()) {
                     Log.w(TAG, "audio capture stopped, restarting capture", null);
-                    startCapture();
+                    reconcileCapture(true);
+                } else {
+                    reconcileCapture(false); // also retries a camera that could not be opened
                 }
+                updateSecondary();
             } catch (Exception e) {
                 Log.w(TAG, "tick failed", e);
             }
@@ -912,6 +1013,11 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         @Override
         public String title() {
             return currentSettings().title;
+        }
+
+        @Override
+        public boolean streamingEnabled() {
+            return StreamService.this.streamingEnabled();
         }
 
         @Override
@@ -981,6 +1087,8 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             RtspServer r = rtsp;
             AudioHub a = audioHub;
             o.put("streaming", c != null && c.isStreaming());
+            o.put("streamingEnabled", streamingEnabled());
+            o.put("cameraActive", c != null && c.isStreaming());
             o.put("fps", p == null ? 0 : Math.round(p.measuredFps() * 10) / 10.0);
             o.put("width", p == null ? 0 : p.outWidth());
             o.put("height", p == null ? 0 : p.outHeight());
@@ -1037,7 +1145,7 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         worker.post(() -> {
             try {
                 if (restartCapture) {
-                    startCapture();
+                    reconcileCapture(true);
                 } else {
                     FramePipeline p = pipeline;
                     if (p != null) p.updateSettings(updated);
@@ -1119,11 +1227,13 @@ public class StreamService extends Service implements StreamBackend, CameraContr
                 AppPrefs.saveTimelapseConfig(this, cfg);
                 AppPrefs.setTimelapseActive(this, true);
                 syncTimelapse();
+                worker.post(() -> reconcileCapture(false)); // the camera has to run for it
                 break;
             }
             case "stop":
                 AppPrefs.setTimelapseActive(this, false);
                 syncTimelapse();
+                worker.post(() -> reconcileCapture(false)); // may release the camera if nothing else needs it
                 break;
             case "delete": {
                 String name = req.getString("session");
@@ -1161,6 +1271,13 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             }
         }
         return webUi;
+    }
+
+    @Override
+    public boolean streamingEnabled() {
+        synchronized (lock) {
+            return settings.streaming;
+        }
     }
 
     @Override

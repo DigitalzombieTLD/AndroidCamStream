@@ -18,6 +18,7 @@ Turn an old Android phone (Android 9+) into a network camera, similar to DroidCa
 | **Motion detection** | Optional, **per camera**: SMS, URL call (GET/POST), saved video clip (with seconds before the motion) and/or a short timelapse. SMS and URL calls are limited to N per M minutes. A text log can be read and cleared in the web UI. A second camera can watch in the background (if the phone can run both cameras at once). |
 | **Overlay API** | `GET /api/overlay?text=Hello` sets the overlay text of the stream and the timelapse (or `stream=` / `timelapse=` separately). |
 | **Battery** | Battery level and a charging icon in the web UI. |
+| **Web server independent of the stream** | The web interface (HTTP/HTTPS, API, timelapse and clip downloads, settings) always runs while the service runs. Video/audio streaming can be switched off in the web UI or the app to save battery. The camera, microphone and encoders are then released completely, unless a running timelapse or motion detection needs the camera (a timelapse alone needs neither microphone nor encoder). |
 | **Always on** | Foreground service with CPU + Wi-Fi wake locks: keeps streaming in the background and on the lock screen. |
 | **Self-healing** | Camera is re-opened after disconnects/errors/stalls; the service is restarted after a crash (alarm-based watchdog, `START_STICKY`), and after a reboot or app update. |
 | **Optional password** | HTTP and RTSP Basic authentication (set in the app). |

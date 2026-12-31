@@ -57,6 +57,7 @@ public class MainActivity extends Activity {
     private TextView statusText;
     private TextView urlText;
     private Button toggleButton;
+    private Switch streamingSwitch;
     private Switch frontSwitch;
     private Spinner sizeSpinner;
     private Spinner fpsSpinner;
@@ -172,7 +173,20 @@ public class MainActivity extends Activity {
         statusText = text(root, "", 18, true);
         urlText = text(root, "", 14, false);
         urlText.setTextIsSelectable(true);
-        toggleButton = button(root, "Start streaming", v -> toggleStreaming());
+        toggleButton = button(root, "Start service", v -> toggleStreaming());
+        streamingSwitch = new Switch(this);
+        streamingSwitch.setText("Video / audio streaming");
+        streamingSwitch.setOnCheckedChangeListener((b, checked) -> {
+            if (updating) return;
+            try {
+                apply(new JSONObject().put("streaming", checked));
+            } catch (Exception e) {
+                toast(e.getMessage());
+            }
+        });
+        root.addView(streamingSwitch);
+        text(root, "The service always runs the web interface. Turning streaming off releases the camera and "
+                + "microphone to save battery - unless a timelapse or motion detection needs them.", 12, false);
 
         header(root, "Name");
         titleEdit = edit(root, "Title (shown in the web interface and browser tab)", InputType.TYPE_CLASS_TEXT);
@@ -417,6 +431,7 @@ public class MainActivity extends Activity {
             passEdit.setText(AppPrefs.password(this));
             autostartSwitch.setChecked(AppPrefs.autostart(this));
             titleEdit.setText(s.title);
+            streamingSwitch.setChecked(s.streaming);
             fillTimelapse();
             fillMotion(false);
             fillHttps();
@@ -471,8 +486,11 @@ public class MainActivity extends Activity {
                 try {
                     JSONObject st = new JSONObject(svc.statusJson());
                     StringBuilder sb = new StringBuilder();
-                    sb.append(st.optBoolean("streaming") ? "Streaming" : "Starting...");
-                    if (st.optBoolean("streaming")) {
+                    boolean streamOn = st.optBoolean("streamingEnabled", true);
+                    sb.append(!streamOn ? "Web interface running, streaming off"
+                            + (st.optBoolean("cameraActive") ? " (camera on for timelapse / motion)" : "")
+                            : st.optBoolean("streaming") ? "Streaming" : "Starting...");
+                    if (streamOn && st.optBoolean("streaming")) {
                         sb.append(" ").append(st.optInt("width")).append("x").append(st.optInt("height"))
                                 .append(" @ ").append(st.optDouble("fps")).append(" fps");
                     }
@@ -487,7 +505,7 @@ public class MainActivity extends Activity {
             } else {
                 statusText.setText(enabled ? "Waiting for service..." : "Stopped");
             }
-            toggleButton.setText(enabled ? "Stop streaming" : "Start streaming");
+            toggleButton.setText(enabled ? "Stop service (web interface stops too)" : "Start service");
 
             StringBuilder urls = new StringBuilder();
             List<String> ips = NetUtil.ipv4Addresses();

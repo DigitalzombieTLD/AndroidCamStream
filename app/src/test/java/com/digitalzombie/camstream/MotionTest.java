@@ -117,6 +117,28 @@ public class MotionTest {
     }
 
     @Test
+    public void cameraAndMicrophoneAreReleasedWhenNothingNeedsThem() {
+        // nothing active: everything off (the web interface does not depend on any of it)
+        assertFalse(CapturePlan.cameraNeeded(false, false, false, false));
+        assertFalse(CapturePlan.encoderNeeded(false, false));
+        assertFalse(CapturePlan.microphoneNeeded(true, false, false));
+
+        // each user alone keeps the camera on
+        assertTrue(CapturePlan.cameraNeeded(true, false, false, false));
+        assertTrue(CapturePlan.cameraNeeded(false, true, false, false)); // timelapse without streaming
+        assertTrue(CapturePlan.cameraNeeded(false, false, true, false)); // motion detection
+        assertTrue(CapturePlan.cameraNeeded(false, false, false, true)); // second camera for motion
+
+        // a timelapse alone needs neither the encoder nor the microphone
+        assertFalse(CapturePlan.encoderNeeded(false, false));
+        assertFalse(CapturePlan.microphoneNeeded(true, false, false));
+        // motion clips need the encoder, and the microphone only if audio is enabled
+        assertTrue(CapturePlan.encoderNeeded(false, true));
+        assertTrue(CapturePlan.microphoneNeeded(true, false, true));
+        assertFalse(CapturePlan.microphoneNeeded(false, true, true));
+    }
+
+    @Test
     public void ringWithoutKeyFrameGivesNothing() {
         EncodedRing ring = new EncodedRing(5_000_000);
         ring.addVideo(new byte[]{1}, 0, 1, 1000, false);

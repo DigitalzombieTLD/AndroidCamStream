@@ -132,6 +132,10 @@ final class HttpServer {
         boolean get = req.method.equals("GET") || req.method.equals("HEAD");
         if (get && (path.equals("/") || path.equals("/index.html"))) {
             respond(out, 200, "text/html; charset=utf-8", backend.webUi(), "");
+        } else if (get && !backend.streamingEnabled() && (path.equals("/stream.mjpg") || path.equals("/video")
+                || path.equals("/video.mjpg") || path.equals("/snapshot.jpg") || path.equals("/snapshot")
+                || path.equals("/audio.wav") || path.equals("/audio"))) {
+            respond(out, 503, "text/plain", "Streaming is switched off".getBytes(StandardCharsets.UTF_8), "");
         } else if (get && (path.equals("/stream.mjpg") || path.equals("/video") || path.equals("/video.mjpg"))) {
             serveMjpeg(out);
         } else if (get && (path.equals("/snapshot.jpg") || path.equals("/snapshot"))) {
@@ -367,7 +371,7 @@ final class HttpServer {
         hub.clientConnected();
         try {
             long seq = 0;
-            while (running) {
+            while (running && backend.streamingEnabled()) {
                 JpegHub.Frame f = hub.awaitNext(seq, 5000);
                 if (f == null) continue;
                 seq = f.seq;
@@ -399,7 +403,7 @@ final class HttpServer {
         out.flush();
         BlockingQueue<byte[]> q = hub.subscribe();
         try {
-            while (running) {
+            while (running && backend.streamingEnabled()) {
                 byte[] chunk = q.poll(2, TimeUnit.SECONDS);
                 if (chunk == null) {
                     if (backend.audio() != hub) return; // capture restarted: end the response so the client reconnects

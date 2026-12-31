@@ -32,6 +32,8 @@
   .urls code { display:block; word-break:break-all; background:#10141a; padding:4px 6px; border-radius:4px; margin:4px 0; user-select:all; }
   #msg { min-height:18px; font-size:12px; color:#ffb454; }
   .hidden { display:none !important; }
+  #videoOff { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; min-height:260px; color:var(--dim); padding:20px; }
+  #btnStreaming.off { border-color:#ff5252; color:#ff8a80; }
   #battery { display:inline-flex; align-items:center; gap:6px; margin-left:auto; color:var(--dim); font-size:13px; }
   .batt { position:relative; width:30px; height:14px; border:2px solid var(--dim); border-radius:3px; padding:1px; }
   .batt::after { content:""; position:absolute; right:-5px; top:2px; width:3px; height:6px; background:var(--dim); border-radius:0 2px 2px 0; }
@@ -58,11 +60,12 @@
 <header>
   <h1 id="title">CamStream</h1>
   <span id="status">connecting...</span>
+  <button id="btnStreaming" title="Turn video/audio streaming on or off. The web interface keeps running; timelapse and motion detection keep the camera on when they need it.">Streaming: ...</button>
   <span id="battery" class="hidden" title="Phone battery"><span id="chargeIcon" class="hidden" title="Charging">&#9889;</span><span class="batt" id="battBox"><i id="battFill" style="width:0"></i></span><span id="battText"></span></span>
 </header>
 <main>
   <section>
-    <div id="videoWrap"><img id="video" alt="stream"></div>
+    <div id="videoWrap"><img id="video" alt="stream"><div id="videoOff" class="hidden"><div>Streaming is switched off.</div><div class="val">The camera is released to save battery unless a timelapse or motion detection needs it.</div><button class="primary" id="btnStreamOn">Turn streaming on</button></div></div>
     <div class="toolbar">
       <button id="btnAudio">&#128263; Audio off</button>
       <button id="btnSnap">&#128247; Snapshot</button>
@@ -196,6 +199,7 @@
       <div class="row"><label>Save</label><div><label><input type="checkbox" id="tlImages"> images</label> &nbsp; <label><input type="checkbox" id="tlVideo"> video (MP4)</label></div></div>
       <div class="row"><label>Video fps</label><input type="number" id="tlVideoFps" min="1" max="60" style="width:100%"></div>
       <div class="row"><label>Image quality</label><div><input type="range" id="tlQuality" min="50" max="100" step="1"><span class="val" id="tlQualityVal"></span></div></div>
+      <div class="val">The timelapse keeps running when streaming is switched off.</div>
       <div class="val">Every start creates a new session. Images are the safest choice: an MP4 is only finished when the timelapse is stopped.</div>
 
       <h2 style="margin-top:14px">Timelapse: custom text</h2>
@@ -317,8 +321,25 @@
     if (document.activeElement !== $('titleInput')) $('titleInput').value = t;
   }
 
+  function applyStreamingUi() {
+    const on = S.streaming !== false;
+    $('btnStreaming').textContent = on ? 'Streaming: ON' : 'Streaming: OFF';
+    $('btnStreaming').classList.toggle('off', !on);
+    $('videoOff').classList.toggle('hidden', on);
+    $('video').classList.toggle('hidden', !on);
+    $('btnAudio').disabled = !on; $('btnSnap').disabled = !on;
+    if (!on) { $('video').removeAttribute('src'); if (audioEl) { audioEl.pause(); audioEl = null; $('btnAudio').textContent = '\uD83D\uDD07 Audio off'; $('btnAudio').classList.remove('on'); } }
+    else if (!$('video').getAttribute('src')) reloadVideo();
+  }
+
+  async function setStreaming(on) {
+    if (await post({ streaming: on })) { fill(); msg(on ? 'Streaming turned on - starting the camera...' : 'Streaming turned off'); if (on) setTimeout(reloadVideo, 2500); }
+  }
+
   function fill() {
     applyTitle();
+    applyStreamingUi();
+    if (!caps.cameras.length) { $('status').textContent = 'No usable camera found on this phone'; return; }
     const cam = curCam();
     options($('camera'), caps.cameras.map(c => [c.id, c.facing + ' (' + c.id + ')']), S.cameraId);
     fillSizes(cam, S.width, S.height, S.fps);
@@ -703,6 +724,8 @@
       if (t) { $('title').textContent = t; document.title = t; }
       send({ title: $('titleInput').value }, 500);
     });
+    $('btnStreaming').addEventListener('click', () => setStreaming(S.streaming === false));
+    $('btnStreamOn').addEventListener('click', () => setStreaming(true));
     wireTimelapse();
     wireMotion();
     wireHttps();
@@ -757,7 +780,7 @@
   async function pollStatus() {
     try {
       const st = await (await fetch('/api/status')).json();
-      $('status').textContent = (st.streaming ? st.width + 'x' + st.height + ' @ ' + st.fps + ' fps' : 'camera starting...') +
+      $('status').textContent = (st.streamingEnabled === false ? 'streaming off' + (st.cameraActive ? ' (camera on for timelapse / motion)' : ' (camera released)') : st.streaming ? st.width + 'x' + st.height + ' @ ' + st.fps + ' fps' : 'camera starting...') +
         '  |  viewers: ' + st.mjpegClients + ' MJPEG, ' + st.rtspClients + ' RTSP' + (st.error ? '  |  ' + st.error : '');
       const b = st.battery;
       if (b && b.percent >= 0) {
@@ -784,7 +807,7 @@
     $('urlOverlay').textContent = location.origin + '/api/overlay?text=Hello';
     $('urlSnap').textContent = location.origin + '/snapshot.jpg';
     $('urlAudio').textContent = location.origin + '/audio.wav';
-    wire(); fill(); reloadVideo(); pollStatus();
+    wire(); fill(); if (S.streaming !== false) reloadVideo(); pollStatus();
   }
   init().catch(e => { $('status').textContent = 'failed to load: ' + e; });
 })();
