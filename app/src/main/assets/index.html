@@ -18,13 +18,13 @@
   #videoWrap { background:#000; border-radius:8px; overflow:hidden; text-align:center; }
   #video { width:100%; max-height:80vh; object-fit:contain; display:block; margin:auto; }
   .toolbar { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
-  button, select, input[type=text] { background:#232a33; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; }
+  button, select, input[type=text], input[type=number] { background:#232a33; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; }
   button { cursor:pointer; } button:hover { border-color:var(--acc); }
   button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
   button.on { border-color:var(--acc); color:var(--acc); }
   .row { display:grid; grid-template-columns:130px 1fr; gap:8px; align-items:center; margin:8px 0; }
   .row > label { color:var(--dim); }
-  .row select, .row input[type=text] { width:100%; }
+  .row select, .row input[type=text], .row input[type=number] { width:100%; }
   input[type=range] { width:100%; }
   .val { color:var(--dim); font-size:12px; }
   .grid3 { display:grid; grid-template-columns:repeat(3, 34px); gap:4px; }
@@ -32,12 +32,33 @@
   .urls code { display:block; word-break:break-all; background:#10141a; padding:4px 6px; border-radius:4px; margin:4px 0; user-select:all; }
   #msg { min-height:18px; font-size:12px; color:#ffb454; }
   .hidden { display:none !important; }
+  #battery { display:inline-flex; align-items:center; gap:6px; margin-left:auto; color:var(--dim); font-size:13px; }
+  .batt { position:relative; width:30px; height:14px; border:2px solid var(--dim); border-radius:3px; padding:1px; }
+  .batt::after { content:""; position:absolute; right:-5px; top:2px; width:3px; height:6px; background:var(--dim); border-radius:0 2px 2px 0; }
+  .batt i { display:block; height:100%; background:#4caf50; border-radius:1px; }
+  .batt.low i { background:#e53935; } .batt.mid i { background:#fbc02d; }
+  #chargeIcon { color:#fbc02d; font-size:15px; }
+  .bar { height:8px; background:#10141a; border-radius:4px; overflow:hidden; margin:6px 0; }
+  .bar i { display:block; height:100%; background:var(--acc); }
+  table.sessions { width:100%; border-collapse:collapse; margin-top:8px; }
+  table.sessions td { padding:6px 4px; border-top:1px solid var(--line); vertical-align:top; }
+  table.sessions .name { font-weight:600; word-break:break-all; }
+  table.sessions .meta { color:var(--dim); font-size:12px; }
+  .actions { display:flex; gap:4px; flex-wrap:wrap; margin-top:4px; }
+  .actions a, .actions button { font-size:12px; padding:3px 7px; color:var(--fg); background:#232a33; border:1px solid var(--line); border-radius:5px; text-decoration:none; cursor:pointer; }
+  .actions a:hover, .actions button:hover { border-color:var(--acc); }
+  .rec { color:#ff5252; font-weight:600; }
+  pre#mLog { background:#10141a; border:1px solid var(--line); border-radius:6px; padding:8px; height:220px; overflow:auto; font-size:12px; white-space:pre-wrap; word-break:break-word; margin:6px 0; }
+  .sub { margin:14px 0 6px; color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:.06em; }
+  .warn { color:#ffb454; font-size:12px; }
+  .row.wide { grid-template-columns:1fr; }
 </style>
 </head>
 <body>
 <header>
-  <h1>CamStream</h1>
+  <h1 id="title">CamStream</h1>
   <span id="status">connecting...</span>
+  <span id="battery" class="hidden" title="Phone battery"><span id="chargeIcon" class="hidden" title="Charging">&#9889;</span><span class="batt" id="battBox"><i id="battFill" style="width:0"></i></span><span id="battText"></span></span>
 </header>
 <main>
   <section>
@@ -52,12 +73,21 @@
       <h2>Stream URLs</h2>
       <div>RTSP (VLC, ffplay, ...)</div><code id="urlRtsp"></code>
       <div>MJPEG (browsers, VLC, ...)</div><code id="urlMjpeg"></code>
+      <div id="httpsLabel" class="hidden">HTTPS</div><code id="urlHttps" class="hidden"></code>
       <div>Snapshot</div><code id="urlSnap"></code>
       <div>Audio (WAV)</div><code id="urlAudio"></code>
+      <div>Set overlay text (stream + timelapse; or <code style="display:inline;margin:0">stream=</code> / <code style="display:inline;margin:0">timelapse=</code>)</div><code id="urlOverlay"></code>
     </div>
   </section>
   <aside>
     <div id="msg"></div>
+
+    <div class="card">
+      <h2>Name</h2>
+      <div class="row"><label>Title</label><input type="text" id="titleInput" maxlength="60" placeholder="CamStream"></div>
+      <div class="val">Shown in the page header and the browser tab, so several cameras are easy to tell apart.</div>
+    </div>
+
 
     <div class="card">
       <h2>Video</h2>
@@ -99,6 +129,99 @@
       <div class="row"><label>Color</label><input type="color" id="overlayColor"></div>
       <div class="row"><label>Size</label><div><input type="range" id="overlaySize" min="1" max="20" step="1"><span class="val" id="overlaySizeVal"></span></div></div>
     </div>
+    <div class="card" id="cardMotion">
+      <h2>Motion detection</h2>
+      <div class="row"><label>Camera</label><select id="mCam"></select></div>
+      <div id="mCamRole" class="val"></div>
+
+      <div class="sub">Detection</div>
+      <div class="row"><label>Enabled</label><input type="checkbox" id="mEnabled"></div>
+      <div class="row"><label>Sensitivity</label><div><input type="range" id="mSens" min="1" max="10" step="1"><span class="val" id="mSensVal"></span></div></div>
+      <div class="row"><label>Min. area</label><div><input type="range" id="mArea" min="1" max="50" step="1"><span class="val" id="mAreaVal"></span></div></div>
+      <div class="row"><label>Pause between events (s)</label><input type="number" id="mCooldown" min="0" max="3600"></div>
+
+      <div class="sub">SMS</div>
+      <div class="row"><label>Send SMS</label><input type="checkbox" id="mSmsOn"></div>
+      <div class="row"><label>Number</label><input type="text" id="mSmsNum" placeholder="+49 170 1234567"></div>
+      <div class="row"><label>Text</label><input type="text" id="mSmsText" maxlength="300"></div>
+      <div class="row"><label>Limit</label><div>max <input type="number" id="mSmsMax" min="0" style="width:70px"> per <input type="number" id="mSmsWin" min="1" style="width:80px"> min <span class="val">(0 = unlimited)</span></div></div>
+      <div class="toolbar"><button id="mTestSms">Send test SMS</button></div>
+      <div id="mSmsWarn" class="warn hidden">The SMS permission is not granted: open the app on the phone and press "Send test SMS" there once.</div>
+
+      <div class="sub">Call a URL</div>
+      <div class="row"><label>Call URL</label><input type="checkbox" id="mUrlOn"></div>
+      <div class="row"><label>URL</label><input type="text" id="mUrl" placeholder="https://example.org/hook?cam={camera}"></div>
+      <div class="row"><label>Method</label><select id="mUrlMethod"><option>GET</option><option>POST</option></select></div>
+      <div class="row"><label>Limit</label><div>max <input type="number" id="mUrlMax" min="0" style="width:70px"> per <input type="number" id="mUrlWin" min="1" style="width:80px"> min <span class="val">(0 = unlimited)</span></div></div>
+      <div class="val">Placeholders: {title} {camera} {time} {date} {datetime} {timestamp} {percent}. POST sends them as JSON.</div>
+      <div class="toolbar"><button id="mTestUrl">Call URL now</button></div>
+
+      <div class="sub">Save video clip</div>
+      <div class="row"><label>Save clips</label><input type="checkbox" id="mClipOn"></div>
+      <div class="row"><label>Before motion (s)</label><input type="number" id="mClipPre" min="0" max="10"></div>
+      <div class="row"><label>Length (s)</label><input type="number" id="mClipLen" min="5" max="600"></div>
+      <div class="row"><label>Extend</label><label><input type="checkbox" id="mClipExt"> keep recording while there is motion</label></div>
+      <div class="row"><label>Keep last</label><div><input type="number" id="mClipKeep" min="0" max="1000" style="width:80px"> clips <span class="val">(0 = all)</span></div></div>
+
+      <div class="sub">Save timelapse after motion</div>
+      <div class="row"><label>Timelapse</label><input type="checkbox" id="mTlOn"></div>
+      <div class="row"><label>Interval (s)</label><input type="number" id="mTlInt" min="1" max="3600"></div>
+      <div class="row"><label>For (minutes)</label><input type="number" id="mTlDur" min="1" max="1440"></div>
+      <div class="val">Saved like normal timelapses (see Sessions below, names start with "motion_"), using their image/video settings.</div>
+
+      <div class="toolbar"><button id="mSim">Simulate motion</button></div>
+      <div id="mStatus" class="val"></div>
+
+      <div class="sub">Second camera (motion only)</div>
+      <div class="row"><label>Use</label><select id="mSecondary"></select></div>
+      <div id="mSecState" class="val"></div>
+      <div id="mSecNote" class="val"></div>
+      <div class="toolbar"><button id="mRetry" class="hidden">Try again</button></div>
+
+      <div class="sub">Recorded clips</div>
+      <div id="mStorage" class="val"></div>
+      <table class="sessions" id="mClips"></table>
+      <div id="mNoClips" class="val hidden">No clips yet.</div>
+
+      <div class="sub">Log</div>
+      <pre id="mLog"></pre>
+      <div class="toolbar"><button id="mLogRefresh">Refresh</button><button id="mLogClear">Clear log</button><a href="/api/motion/log" target="_blank" style="align-self:center">Open as text</a></div>
+    </div>
+
+    <div class="card" id="cardTimelapse">
+      <h2>Timelapse</h2>
+      <div id="tlStatus" class="val">Idle</div>
+      <div class="toolbar"><button class="primary" id="btnTl">Start timelapse</button></div>
+      <div class="row"><label>Interval (s)</label><input type="number" id="tlInterval" min="1" max="86400" style="width:100%"></div>
+      <div class="row"><label>Save</label><div><label><input type="checkbox" id="tlImages"> images</label> &nbsp; <label><input type="checkbox" id="tlVideo"> video (MP4)</label></div></div>
+      <div class="row"><label>Video fps</label><input type="number" id="tlVideoFps" min="1" max="60" style="width:100%"></div>
+      <div class="row"><label>Image quality</label><div><input type="range" id="tlQuality" min="50" max="100" step="1"><span class="val" id="tlQualityVal"></span></div></div>
+      <div class="val">Every start creates a new session. Images are the safest choice: an MP4 is only finished when the timelapse is stopped.</div>
+
+      <h2 style="margin-top:14px">Timelapse: custom text</h2>
+      <div class="row"><label>Show</label><input type="checkbox" id="tlOv"></div>
+      <div class="row"><label>Text</label><input type="text" id="tlOvText" maxlength="200" placeholder="custom text"></div>
+      <div class="row"><label>Position</label><div class="grid3" id="tlOvGrid"></div></div>
+      <div class="row"><label>Font</label><select id="tlOvFont"></select></div>
+      <div class="row"><label>Style</label><div><label><input type="checkbox" id="tlOvBold"> bold</label> &nbsp; <label><input type="checkbox" id="tlOvItalic"> italic</label></div></div>
+      <div class="row"><label>Color</label><input type="color" id="tlOvColor"></div>
+      <div class="row"><label>Size</label><div><input type="range" id="tlOvSize" min="1" max="20" step="1"><span class="val" id="tlOvSizeVal"></span></div></div>
+
+      <h2 style="margin-top:14px">Timelapse: date / time</h2>
+      <div class="row"><label>Show</label><input type="checkbox" id="tlTm"></div>
+      <div class="row"><label>Format</label><select id="tlTmFmt"><option value="datetime">date + time</option><option value="time">time only</option><option value="date">date only</option></select></div>
+      <div class="row"><label>Position</label><div class="grid3" id="tlTmGrid"></div></div>
+      <div class="row"><label>Font</label><select id="tlTmFont"></select></div>
+      <div class="row"><label>Style</label><div><label><input type="checkbox" id="tlTmBold"> bold</label> &nbsp; <label><input type="checkbox" id="tlTmItalic"> italic</label></div></div>
+      <div class="row"><label>Color</label><input type="color" id="tlTmColor"></div>
+      <div class="row"><label>Size</label><div><input type="range" id="tlTmSize" min="1" max="20" step="1"><span class="val" id="tlTmSizeVal"></span></div></div>
+
+      <h2 style="margin-top:14px">Sessions</h2>
+      <div id="tlStorage" class="val"></div>
+      <div class="bar"><i id="tlStorageBar" style="width:0"></i></div>
+      <table class="sessions" id="tlTable"></table>
+      <div id="tlEmpty" class="val hidden">No timelapses yet.</div>
+    </div>
   </aside>
 </main>
 
@@ -107,7 +230,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const POS = [['tl','Top left'],['tc','Top center'],['tr','Top right'],['ml','Middle left'],['c','Center'],['mr','Middle right'],['bl','Bottom left'],['bc','Bottom center'],['br','Bottom right']];
-  let caps = null, S = {}, audioEl = null, debounce = {};
+  let caps = null, S = {}, audioEl = null, debounce = {}, TL = null;
 
   const camById = id => caps.cameras.find(c => c.id === id) || caps.cameras[0];
   const curCam = () => camById(S.cameraId);
@@ -161,7 +284,15 @@
     $(valId).textContent = ' ' + fmt(value);
   }
 
+  function applyTitle() {
+    const t = S.title || 'CamStream';
+    $('title').textContent = t;
+    document.title = t;
+    if (document.activeElement !== $('titleInput')) $('titleInput').value = t;
+  }
+
   function fill() {
+    applyTitle();
     const cam = curCam();
     options($('camera'), caps.cameras.map(c => [c.id, c.facing + ' (' + c.id + ')']), S.cameraId);
     fillSizes(cam, S.width, S.height, S.fps);
@@ -191,6 +322,7 @@
     show('rowAeLock', cam.aeLock); $('aeLock').checked = S.aeLock;
     show('rowAwbLock', cam.awbLock); $('awbLock').checked = S.awbLock;
     show('rowStab', cam.stabilization); $('stabilization').checked = S.stabilization;
+    $('cardControls').classList.toggle('hidden', !document.querySelector('#cardControls .row:not(.hidden)'));
 
     if (document.activeElement !== $('overlayText')) $('overlayText').value = S.overlayText;
     for (const b of $('posGrid').children) b.classList.toggle('sel', b.dataset.pos === S.overlayPos);
@@ -203,7 +335,283 @@
 
   function reloadVideo() { $('video').src = '/stream.mjpg?' + Date.now(); }
 
+  const fmtBytes = b => {
+    if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+    if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(0) + ' KB';
+    return b + ' B';
+  };
+
+  async function tlPost(body) {
+    try {
+      const r = await fetch('/api/timelapse', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const j = await r.json();
+      if (!r.ok) { msg(j.error || 'Error ' + r.status); return false; }
+      TL = j; tlRender(); return true;
+    } catch (e) { msg('Request failed: ' + e); return false; }
+  }
+
+  // the two independent timelapse overlays: id prefix + the config keys each one maps to
+  const TL_GROUPS = [
+    { p: 'tlOv', pos: 'overlayPos', k: { enable: 'overlay', text: 'overlayText', font: 'overlayFont', bold: 'overlayBold', italic: 'overlayItalic', color: 'overlayColor', size: 'overlaySize' } },
+    { p: 'tlTm', pos: 'timePos', k: { enable: 'timeOverlay', fmt: 'timeFormat', font: 'timeFont', bold: 'timeBold', italic: 'timeItalic', color: 'timeColor', size: 'timeSize' } }
+  ];
+  const tlId = (g, suffix) => $(g.p + suffix);
+  const tlSizeLabel = v => ' ' + v + ' % of height';
+
+  function tlConfigFromForm() {
+    const cfg = {
+      intervalSec: Number($('tlInterval').value) || 10, images: $('tlImages').checked, video: $('tlVideo').checked,
+      videoFps: Number($('tlVideoFps').value) || 25, jpegQuality: Number($('tlQuality').value)
+    };
+    for (const g of TL_GROUPS) {
+      cfg[g.k.enable] = tlId(g, '').checked;
+      if (g.k.text) cfg[g.k.text] = tlId(g, 'Text').value;
+      if (g.k.fmt) cfg[g.k.fmt] = tlId(g, 'Fmt').value;
+      cfg[g.k.font] = tlId(g, 'Font').value; cfg[g.k.bold] = tlId(g, 'Bold').checked; cfg[g.k.italic] = tlId(g, 'Italic').checked;
+      cfg[g.k.color] = tlId(g, 'Color').value; cfg[g.k.size] = Number(tlId(g, 'Size').value);
+    }
+    return cfg;
+  }
+
+  let tlEditing = false;
+  function tlSaveConfig(extra, delay) {
+    tlEditing = true;
+    clearTimeout(debounce.tl);
+    debounce.tl = setTimeout(async () => { await tlPost(Object.assign({ action: 'config' }, tlConfigFromForm(), extra || {})); tlEditing = false; }, delay || 0);
+  }
+
+  function tlRender() {
+    if (!TL) return;
+    const c = TL.config, active = TL.active;
+    if (!tlEditing) {
+      $('tlInterval').value = c.intervalSec; $('tlImages').checked = c.images; $('tlVideo').checked = c.video;
+      $('tlVideoFps').value = c.videoFps;
+      if (document.activeElement !== $('tlQuality')) { $('tlQuality').value = c.jpegQuality; $('tlQualityVal').textContent = ' ' + c.jpegQuality + ' %'; }
+      for (const g of TL_GROUPS) {
+        tlId(g, '').checked = c[g.k.enable];
+        if (g.k.text && document.activeElement !== tlId(g, 'Text')) tlId(g, 'Text').value = c[g.k.text];
+        if (g.k.fmt) tlId(g, 'Fmt').value = c[g.k.fmt];
+        options(tlId(g, 'Font'), caps.fonts.map(f => [f, f]), c[g.k.font]);
+        tlId(g, 'Bold').checked = c[g.k.bold]; tlId(g, 'Italic').checked = c[g.k.italic];
+        tlId(g, 'Color').value = c[g.k.color].toLowerCase();
+        if (document.activeElement !== tlId(g, 'Size')) { tlId(g, 'Size').value = c[g.k.size]; tlId(g, 'SizeVal').textContent = tlSizeLabel(c[g.k.size]); }
+        for (const b of tlId(g, 'Grid').children) b.classList.toggle('sel', b.dataset.pos === c[g.pos]);
+      }
+    }
+    $('btnTl').textContent = active ? 'Stop timelapse' : 'Start timelapse';
+    $('btnTl').classList.toggle('primary', !active);
+    const st = $('tlStatus'); st.textContent = '';
+    if (active) {
+      const rec = document.createElement('span'); rec.className = 'rec'; rec.textContent = '\u25CF Recording';
+      st.appendChild(rec);
+      st.appendChild(document.createTextNode('  ' + (TL.session || 'starting...') + ' - ' + TL.frames + ' frames' + (TL.nextInSec ? ', next in ' + TL.nextInSec + ' s' : '')));
+    } else {
+      st.textContent = TL.error ? 'Stopped: ' + TL.error : 'Idle';
+    }
+
+    // storage
+    const used = TL.usedBytes, free = TL.freeBytes, total = TL.totalBytes;
+    $('tlStorage').textContent = 'Free space on the phone: ' + fmtBytes(free) + (total ? ' of ' + fmtBytes(total) : '') + '  |  Timelapses use: ' + fmtBytes(used);
+    $('tlStorageBar').style.width = (total ? Math.min(100, Math.round((total - free) * 100 / total)) : 0) + '%';
+
+    // sessions
+    const table = $('tlTable'); table.textContent = '';
+    $('tlEmpty').classList.toggle('hidden', TL.sessions.length > 0);
+    for (const s of TL.sessions) {
+      const tr = document.createElement('tr'), td = document.createElement('td');
+      const name = document.createElement('div'); name.className = 'name'; name.textContent = s.name;
+      if (s.active) { const r = document.createElement('span'); r.className = 'rec'; r.textContent = '  \u25CF recording'; name.appendChild(r); }
+      const meta = document.createElement('div'); meta.className = 'meta';
+      meta.textContent = new Date(s.modified).toLocaleString() + '  |  ' + s.frames + ' frames (' + fmtBytes(s.imageBytes) + ')' +
+        (s.videoBytes ? '  |  video ' + fmtBytes(s.videoBytes) : '') + '  |  total ' + fmtBytes(s.imageBytes + s.videoBytes);
+      const actions = document.createElement('div'); actions.className = 'actions';
+      const link = (text, href, newTab) => { const a = document.createElement('a'); a.textContent = text; a.href = href; if (newTab) a.target = '_blank'; actions.appendChild(a); };
+      const q = encodeURIComponent(s.name);
+      if (s.videoBytes && !s.active) { link('\u25B6 Play', '/timelapse/' + q + '/video.mp4', true); link('\u2B07 MP4', '/timelapse/' + q + '/video.mp4?download=1'); }
+      if (s.frames) { link('\u2B07 Images (ZIP)', '/timelapse/' + q + '/images.zip'); link('Last frame', '/timelapse/' + q + '/last.jpg', true); }
+      if (!s.active) {
+        const ren = document.createElement('button'); ren.textContent = 'Rename';
+        ren.addEventListener('click', async () => {
+          const n = prompt('New name for ' + s.name + ' (letters, digits, - and _):', s.name);
+          if (n && n !== s.name) await tlPost({ action: 'rename', session: s.name, name: n });
+        });
+        const del = document.createElement('button'); del.textContent = 'Delete';
+        del.addEventListener('click', async () => {
+          if (confirm('Delete timelapse "' + s.name + '" (' + fmtBytes(s.imageBytes + s.videoBytes) + ') permanently?')) await tlPost({ action: 'delete', session: s.name });
+        });
+        actions.appendChild(ren); actions.appendChild(del);
+      }
+      td.appendChild(name); td.appendChild(meta); td.appendChild(actions); tr.appendChild(td); table.appendChild(tr);
+    }
+  }
+
+  async function tlPoll() {
+    try { if (!tlEditing) { TL = await (await fetch('/api/timelapse')).json(); tlRender(); } } catch (e) { /* offline */ }
+    setTimeout(tlPoll, 3000);
+  }
+
+  function wireTimelapse() {
+    for (const g of TL_GROUPS) {
+      for (const [k, label] of POS) {
+        const b = document.createElement('button'); b.dataset.pos = k; b.title = label; b.textContent = k === 'c' ? '\u25CF' : '\u25A0';
+        b.addEventListener('click', () => tlSaveConfig({ [g.pos]: k }));
+        tlId(g, 'Grid').appendChild(b);
+      }
+      if (g.k.text) tlId(g, 'Text').addEventListener('input', () => tlSaveConfig(null, 600));
+      for (const suffix of ['', 'Fmt', 'Font', 'Bold', 'Italic']) {
+        const el = tlId(g, suffix); if (el) el.addEventListener('change', () => tlSaveConfig());
+      }
+      tlId(g, 'Color').addEventListener('input', () => tlSaveConfig(null, 250));
+      tlId(g, 'Size').addEventListener('input', () => { tlId(g, 'SizeVal').textContent = tlSizeLabel(tlId(g, 'Size').value); tlSaveConfig(null, 300); });
+    }
+    for (const id of ['tlInterval', 'tlVideoFps']) $(id).addEventListener('input', () => tlSaveConfig(null, 600));
+    for (const id of ['tlImages', 'tlVideo']) $(id).addEventListener('change', () => tlSaveConfig());
+    $('tlQuality').addEventListener('input', () => { $('tlQualityVal').textContent = ' ' + $('tlQuality').value + ' %'; tlSaveConfig(null, 300); });
+    $('btnTl').addEventListener('click', async () => {
+      if (TL && TL.active) await tlPost({ action: 'stop' });
+      else await tlPost(Object.assign({ action: 'start' }, tlConfigFromForm()));
+    });
+    tlPoll();
+  }
+
+
+  // ------------------------------------------------------------------ motion detection
+  let M = null, mSel = null, mEditing = false;
+  const M_FIELDS = [
+    ['mEnabled', 'enabled', 'bool'], ['mSens', 'sensitivity', 'int'], ['mArea', 'minAreaPercent', 'int'], ['mCooldown', 'cooldownSec', 'int'],
+    ['mSmsOn', 'smsEnabled', 'bool'], ['mSmsNum', 'smsNumber', 'str'], ['mSmsText', 'smsText', 'str'], ['mSmsMax', 'smsMaxCount', 'int'], ['mSmsWin', 'smsWindowMin', 'int'],
+    ['mUrlOn', 'urlEnabled', 'bool'], ['mUrl', 'url', 'str'], ['mUrlMethod', 'urlMethod', 'str'], ['mUrlMax', 'urlMaxCount', 'int'], ['mUrlWin', 'urlWindowMin', 'int'],
+    ['mClipOn', 'clipEnabled', 'bool'], ['mClipPre', 'clipPreSec', 'int'], ['mClipLen', 'clipSeconds', 'int'], ['mClipExt', 'clipExtend', 'bool'], ['mClipKeep', 'keepClips', 'int'],
+    ['mTlOn', 'tlEnabled', 'bool'], ['mTlInt', 'tlIntervalSec', 'int'], ['mTlDur', 'tlDurationMin', 'int']
+  ];
+
+  async function mPost(body) {
+    try {
+      const r = await fetch('/api/motion', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const j = await r.json();
+      if (!r.ok) { msg(j.error || 'Error ' + r.status); return null; }
+      M = j; mRender(); if (j.result) msg(j.result); return j;
+    } catch (e) { msg('Request failed: ' + e); return null; }
+  }
+
+  const mCfg = () => (M.cameras.find(c => c.id === mSel) || M.cameras[0]).config;
+  function mForm() {
+    const o = {};
+    for (const [id, key, type] of M_FIELDS) {
+      const el = $(id);
+      o[key] = type === 'bool' ? el.checked : type === 'int' ? Number(el.value) : el.value;
+    }
+    return o;
+  }
+  function mSave(delay) {
+    mEditing = true; clearTimeout(debounce.m);
+    debounce.m = setTimeout(async () => { await mPost(Object.assign({ action: 'config', camera: mSel }, mForm())); mEditing = false; }, delay || 0);
+  }
+
+  function mRender() {
+    if (!M || !M.cameras.length) { $('cardMotion').classList.add('hidden'); return; }
+    if (!mSel || !M.cameras.some(c => c.id === mSel)) mSel = (M.cameras.find(c => c.role === 'stream') || M.cameras[0]).id;
+    const cam = M.cameras.find(c => c.id === mSel);
+    if (!mEditing) {
+      options($('mCam'), M.cameras.map(c => [c.id, c.facing + ' (' + c.id + ')' + (c.role === 'stream' ? ' - streamed' : c.role === 'secondary' ? ' - motion only' : '')]), mSel);
+      const c = cam.config;
+      for (const [id, key, type] of M_FIELDS) {
+        const el = $(id);
+        if (document.activeElement === el) continue;
+        if (type === 'bool') el.checked = c[key]; else el.value = c[key];
+      }
+      $('mSensVal').textContent = ' ' + c.sensitivity + ' / 10'; $('mAreaVal').textContent = ' ' + c.minAreaPercent + ' % of the picture';
+    }
+    $('mCamRole').textContent = cam.role === 'stream' ? 'This camera is the one being streamed.'
+      : cam.role === 'secondary' ? 'This camera runs in the background for motion detection only.'
+      : 'This camera is not running. Settings are saved and used when it becomes the streamed or the second camera.';
+    const warn = $('mSmsWarn');
+    if (!M.telephony) { warn.textContent = 'This phone has no telephony hardware, so SMS cannot be sent.'; warn.classList.remove('hidden'); }
+    else if (!M.smsPermission) { warn.textContent = 'The SMS permission is not granted: open the app on the phone and press "Send test SMS" there once.'; warn.classList.remove('hidden'); }
+    else warn.classList.add('hidden');
+
+    // status
+    const st = cam.status, parts = [];
+    if (st) {
+      parts.push(st.enabled ? 'Watching' : 'Detection off');
+      parts.push(st.events + ' events');
+      if (st.lastMotionMs) parts.push('last motion ' + new Date(st.lastMotionMs).toLocaleTimeString());
+      if (st.recordingClip) parts.push('\u25CF recording clip');
+      if (st.timelapseActive) parts.push('\u25CF motion timelapse running');
+      if (st.lastSms) parts.push('SMS: ' + st.lastSms);
+      if (st.lastUrl) parts.push('URL: ' + st.lastUrl);
+    } else parts.push('Camera not running');
+    $('mStatus').textContent = parts.join('  |  ');
+
+    // second camera
+    const others = M.cameras.filter(c => c.role !== 'stream');
+    if (document.activeElement !== $('mSecondary')) options($('mSecondary'), [['', 'Off']].concat(others.map(c => [c.id, c.facing + ' (' + c.id + ')'])), M.secondary);
+    $('mSecState').textContent = 'State: ' + M.secondaryState;
+    $('mSecNote').textContent = M.concurrentSupported === false ? 'Android says this phone cannot run these two cameras at once.'
+      : M.concurrentSupported === true ? 'Android says this phone can run these two cameras at once.'
+      : M.secondary ? 'Older Android versions cannot tell in advance: the app tries it. If the phone refuses (many Android 9 phones do), it is switched off automatically.' : '';
+    $('mRetry').classList.toggle('hidden', !M.secondaryState.startsWith('not supported'));
+
+    // clips
+    $('mStorage').textContent = 'Free space: ' + fmtBytes(M.freeBytes) + (M.totalBytes ? ' of ' + fmtBytes(M.totalBytes) : '') + '  |  clips use: ' + fmtBytes(M.usedBytes);
+    const table = $('mClips'); table.textContent = '';
+    $('mNoClips').classList.toggle('hidden', M.clips.length > 0);
+    for (const c of M.clips) {
+      const tr = document.createElement('tr'), td = document.createElement('td');
+      const name = document.createElement('div'); name.className = 'name'; name.textContent = c.name;
+      const meta = document.createElement('div'); meta.className = 'meta'; meta.textContent = new Date(c.modified).toLocaleString() + '  |  ' + fmtBytes(c.bytes);
+      const actions = document.createElement('div'); actions.className = 'actions';
+      const a1 = document.createElement('a'); a1.textContent = '\u25B6 Play'; a1.href = '/motion/' + encodeURIComponent(c.name); a1.target = '_blank';
+      const a2 = document.createElement('a'); a2.textContent = '\u2B07 Download'; a2.href = '/motion/' + encodeURIComponent(c.name) + '?download=1';
+      const del = document.createElement('button'); del.textContent = 'Delete';
+      del.addEventListener('click', async () => { if (confirm('Delete clip "' + c.name + '"?')) await mPost({ action: 'delete', name: c.name }); });
+      actions.append(a1, a2, del); td.append(name, meta, actions); tr.appendChild(td); table.appendChild(tr);
+    }
+  }
+
+  async function mLogLoad() {
+    try {
+      const t = await (await fetch('/api/motion/log')).text();
+      const box = $('mLog'), atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+      box.textContent = t || '(empty)';
+      if (atEnd) box.scrollTop = box.scrollHeight;
+    } catch (e) { /* offline */ }
+  }
+
+  async function mPoll() {
+    try { if (!mEditing) { M = await (await fetch('/api/motion')).json(); mRender(); } await mLogLoad(); } catch (e) { /* offline */ }
+    setTimeout(mPoll, 3000);
+  }
+
+  function wireMotion() {
+    $('mCam').addEventListener('change', () => { mSel = $('mCam').value; mRender(); });
+    for (const [id, key, type] of M_FIELDS) {
+      const el = $(id);
+      el.addEventListener(type === 'bool' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
+        if (id === 'mSens') $('mSensVal').textContent = ' ' + el.value + ' / 10';
+        if (id === 'mArea') $('mAreaVal').textContent = ' ' + el.value + ' % of the picture';
+        mSave(type === 'bool' || el.tagName === 'SELECT' ? 0 : 700);
+      });
+    }
+    $('mSecondary').addEventListener('change', () => mPost({ action: 'secondary', camera: $('mSecondary').value }));
+    $('mRetry').addEventListener('click', () => mPost({ action: 'retrysecondary' }));
+    $('mSim').addEventListener('click', () => mPost({ action: 'simulate', camera: mSel }));
+    $('mTestSms').addEventListener('click', async () => { await mPost(Object.assign({ action: 'config', camera: mSel }, mForm())); await mPost({ action: 'testsms', camera: mSel }); });
+    $('mTestUrl').addEventListener('click', async () => { await mPost(Object.assign({ action: 'config', camera: mSel }, mForm())); await mPost({ action: 'testurl', camera: mSel }); });
+    $('mLogRefresh').addEventListener('click', mLogLoad);
+    $('mLogClear').addEventListener('click', async () => { if (confirm('Clear the motion log?')) { await mPost({ action: 'clearlog' }); await mLogLoad(); } });
+    mPoll();
+  }
+
   function wire() {
+    $('titleInput').addEventListener('input', () => {
+      const t = $('titleInput').value.trim();
+      if (t) { $('title').textContent = t; document.title = t; }
+      send({ title: $('titleInput').value }, 500);
+    });
+    wireTimelapse();
+    wireMotion();
     // live controls
     const live = (id, key, conv, delay) => $(id).addEventListener('input', () => send({ [key]: conv($(id)) }, delay));
     const num = el => Number(el.value), chk = el => el.checked, str = el => el.value;
@@ -257,6 +665,14 @@
       const st = await (await fetch('/api/status')).json();
       $('status').textContent = (st.streaming ? st.width + 'x' + st.height + ' @ ' + st.fps + ' fps' : 'camera starting...') +
         '  |  viewers: ' + st.mjpegClients + ' MJPEG, ' + st.rtspClients + ' RTSP' + (st.error ? '  |  ' + st.error : '');
+      const b = st.battery;
+      if (b && b.percent >= 0) {
+        $('battery').classList.remove('hidden');
+        $('battFill').style.width = b.percent + '%';
+        $('battBox').className = 'batt' + (b.percent <= 20 ? ' low' : b.percent <= 50 ? ' mid' : '');
+        $('battText').textContent = b.percent + '%' + (b.charging ? ' charging' : '');
+        $('chargeIcon').classList.toggle('hidden', !b.charging);
+      }
     } catch (e) { $('status').textContent = 'offline'; }
     setTimeout(pollStatus, 2000);
   }
@@ -267,6 +683,11 @@
     const host = location.hostname;
     $('urlRtsp').textContent = caps.rtspAvailable ? 'rtsp://' + host + ':' + caps.rtspPort + '/live' : '(H.264 encoder unavailable)';
     $('urlMjpeg').textContent = location.origin + '/stream.mjpg';
+    if (caps.https && caps.https.active && caps.https.domain) {
+      $('urlHttps').textContent = 'https://' + caps.https.domain + ':' + caps.https.port + '/';
+      $('urlHttps').classList.remove('hidden'); $('httpsLabel').classList.remove('hidden');
+    }
+    $('urlOverlay').textContent = location.origin + '/api/overlay?text=Hello';
     $('urlSnap').textContent = location.origin + '/snapshot.jpg';
     $('urlAudio').textContent = location.origin + '/audio.wav';
     wire(); fill(); reloadVideo(); pollStatus();

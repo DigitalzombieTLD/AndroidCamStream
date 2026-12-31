@@ -51,6 +51,7 @@ final class CameraController {
     private volatile long lastFrameMs;
     private volatile boolean streaming;
     private volatile String lastError = "";
+    private volatile int failCount;
 
     CameraController(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -72,6 +73,11 @@ final class CameraController {
 
     String lastError() {
         return lastError;
+    }
+
+    /** How many times the camera had to be reopened because of an error or disconnect. */
+    int failCount() {
+        return failCount;
     }
 
     /** (Re)opens the camera with the given settings. */
@@ -247,6 +253,7 @@ final class CameraController {
     }
 
     private void fail(String why) {
+        failCount++;
         Log.w(TAG, why, null);
         lastError = why;
         closeInternal();

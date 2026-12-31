@@ -22,6 +22,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.io.InputStream;
 import java.io.ByteArrayOutputStream;
 import java.util.List;
@@ -56,6 +57,7 @@ public class StreamService extends Service implements StreamBackend, CameraContr
 
     static void stop(Context c) {
         AppPrefs.setEnabled(c, false);
+        AppPrefs.setTimelapseActive(c, false);
         Watchdog.cancel(c);
         c.stopService(new Intent(c, StreamService.class));
     }
@@ -69,7 +71,22 @@ public class StreamService extends Service implements StreamBackend, CameraContr
     private final JpegHub jpegHub = new JpegHub();
     private final Auth auth = new Auth();
     private HttpServer http;
+    private HttpServer https;
     private RtspServer rtsp;
+    private final TimelapseRecorder timelapse = new TimelapseRecorder(this::store);
+    private final Object storeLock = new Object();
+    private final Object motionLock = new Object(); // guards read-modify-write of motion settings only
+    private TimelapseStore tlStore;
+    private File tlStoreRoot;
+    private MotionLog motionLogInstance;
+    private final Object logLock = new Object();
+    private volatile MotionEngine primaryMotion;
+    private volatile SecondaryCapture secondary;
+    private volatile String secondaryState = "off";
+    private long secondaryStartedMs;
+    private int mainFailsAtProbe;
+    private long lastCertCheckMs;
+    private long lastRenewAttemptMs;
     private CameraController camera;
     private FramePipeline pipeline;
     private H264Encoder h264;
@@ -95,6 +112,7 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         workerThread = new HandlerThread("stream-service");
         workerThread.start();
         worker = new Handler(workerThread.getLooper());
+        CertManager.setListener(() -> worker.post(this::reloadWebServersInternal));
     }
 
     @Override
@@ -136,6 +154,8 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         destroyed = true;
         instance = null;
         worker.removeCallbacksAndMessages(null);
+        CertManager.setListener(null);
+        timelapse.stop(); // finalises the MP4 of a running session
         stopStreaming();
         releaseLocks();
         workerThread.quitSafely();
@@ -180,7 +200,7 @@ public class StreamService extends Service implements StreamBackend, CameraContr
 
         Notification.Builder b = new Notification.Builder(this, CHANNEL);
         b.setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("CamStream is streaming")
+                .setContentTitle(settings.title + " is streaming")
                 .setContentText(text)
                 .setContentIntent(openPi)
                 .setOngoing(true)
@@ -239,16 +259,15 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             capabilitiesCache = caps.toString();
 
             auth.set(AppPrefs.user(this), AppPrefs.password(this));
-            if (http == null) {
-                http = new HttpServer(AppPrefs.httpPort(this), auth, this);
-                http.start();
-            }
+            motionStore().deletePartFiles(); // unfinished clips from before a crash are not playable
+            startWebServers();
             if (rtsp == null) {
                 rtsp = new RtspServer(AppPrefs.rtspPort(this), auth, media);
                 rtsp.start();
             }
             camera = new CameraController(this, this);
             startCapture();
+            syncTimelapse();
             error = "";
             startedAtMs = System.currentTimeMillis();
             worker.postDelayed(tick, 5000);
@@ -285,6 +304,10 @@ public class StreamService extends Service implements StreamBackend, CameraContr
                         (d, o, l, pts) -> {
                             RtspServer r = rtsp;
                             if (r != null) r.sendAudio(d, o, l, pts);
+                            MotionEngine m = primaryMotion;
+                            if (m != null) m.onAudio(d, o, l, pts);
+                            SecondaryCapture sc = secondary;
+                            if (sc != null) sc.engine().onAudio(d, o, l, pts);
                         });
                 aac.start();
                 audioCapture = new AudioCapture(this::onPcm);
@@ -297,9 +320,11 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         }
 
         try {
-            h264 = new H264Encoder(ow, oh, s.fps, s.bitrateKbps, (d, o, l, pts) -> {
+            h264 = new H264Encoder(ow, oh, s.fps, s.bitrateKbps, (d, o, l, pts, key) -> {
                 RtspServer r = rtsp;
                 if (r != null) r.sendVideo(d, o, l, pts);
+                MotionEngine m = primaryMotion;
+                if (m != null) m.onVideo(d, o, l, pts, key);
             });
             h264.start();
         } catch (Exception e) {
@@ -310,8 +335,51 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         }
 
         jpegHub.reset();
-        pipeline = new FramePipeline(jpegHub, h264, rtsp, s);
         CameraCaps cam = camById(s.cameraId);
+        final int outW = ow;
+        final int outH = oh;
+        MotionEngine motion = new MotionEngine(this, cam.id, cam.facingName() + "_" + cam.id, motionLog(), motionStore(),
+                new MotionClipRecorder.Source() {
+                    @Override
+                    public byte[] sps() {
+                        H264Encoder e = h264;
+                        return e == null ? null : e.sps();
+                    }
+
+                    @Override
+                    public byte[] pps() {
+                        H264Encoder e = h264;
+                        return e == null ? null : e.pps();
+                    }
+
+                    @Override
+                    public int width() {
+                        return outW;
+                    }
+
+                    @Override
+                    public int height() {
+                        return outH;
+                    }
+
+                    @Override
+                    public boolean hasAudio() {
+                        return aac != null;
+                    }
+
+                    @Override
+                    public int audioSampleRate() {
+                        return AudioCapture.SAMPLE_RATE;
+                    }
+
+                    @Override
+                    public int audioChannels() {
+                        return AudioCapture.CHANNELS;
+                    }
+                }, this::store, () -> AppPrefs.timelapseConfig(this), () -> currentSettings().title);
+        motion.setConfig(AppPrefs.motionConfig(this, cam.id));
+        primaryMotion = motion;
+        pipeline = new FramePipeline(jpegHub, h264, rtsp, timelapse, motion, s);
         camera.open(cam, s);
     }
 
@@ -324,6 +392,10 @@ public class StreamService extends Service implements StreamBackend, CameraContr
     }
 
     private void stopCapture() {
+        stopSecondary(); // re-checked by the tick once the main camera streams again
+        MotionEngine pm = primaryMotion;
+        primaryMotion = null;
+        if (pm != null) pm.shutdown();
         if (camera != null) camera.close();
         if (pipeline != null) pipeline.stop();
         pipeline = null;
@@ -340,8 +412,341 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         camera = null;
         if (rtsp != null) rtsp.stop();
         rtsp = null;
+        stopWebServers();
+    }
+
+    // ------------------------------------------------------------------ HTTP / HTTPS
+
+    /**
+     * Starts HTTPS (if enabled and a usable certificate exists) and plain HTTP. With "HTTPS only" the plain
+     * server is left off - but only while HTTPS is really up, so a missing/expired certificate cannot lock
+     * you out of the web interface.
+     */
+    private void startWebServers() throws Exception {
+        if (https == null && AppPrefs.httpsEnabled(this) && CertManager.hasUsableCertificate(this)) {
+            try {
+                javax.net.ssl.SSLContext ctx = CertManager.sslContext(this);
+                HttpServer s = new HttpServer(AppPrefs.httpsPort(this), auth, this, ctx.getServerSocketFactory());
+                s.start();
+                https = s;
+            } catch (Exception e) {
+                Log.e(TAG, "HTTPS server could not start", e);
+                error = "HTTPS: " + e.getMessage();
+            }
+        }
+        boolean plain = !(AppPrefs.httpsOnly(this) && https != null);
+        if (plain && http == null) {
+            HttpServer s = new HttpServer(AppPrefs.httpPort(this), auth, this);
+            s.start();
+            http = s;
+        } else if (!plain && http != null) {
+            http.stop();
+            http = null;
+        }
+    }
+
+    private void stopWebServers() {
         if (http != null) http.stop();
         http = null;
+        if (https != null) https.stop();
+        https = null;
+    }
+
+    private void reloadWebServersInternal() {
+        if (destroyed || !started) return;
+        try {
+            stopWebServers();
+            auth.set(AppPrefs.user(this), AppPrefs.password(this));
+            startWebServers();
+        } catch (Exception e) {
+            Log.e(TAG, "reloading web servers failed", e);
+            error = String.valueOf(e.getMessage());
+        }
+        updateNotification();
+    }
+
+    /** Applies changed HTTPS options (called from the app). */
+    void reloadWebServers() {
+        worker.post(this::reloadWebServersInternal);
+    }
+
+    /** Every 10 minutes: drop HTTPS if its certificate became unusable; every 6 hours: renew if due. */
+    private void certMaintenance(long now) {
+        if (!AppPrefs.httpsEnabled(this)) return;
+        if (https != null && !CertManager.hasUsableCertificate(this)) {
+            reloadWebServersInternal(); // certificate expired: HTTPS stops and plain HTTP comes back
+        }
+        if (AppPrefs.certAutoRenew(this) && now - lastRenewAttemptMs > 6 * 3600 * 1000L && !CertManager.isBusy()
+                && CertManager.needsRenewal(this) && !AppPrefs.certDomain(this).isEmpty()
+                && !AppPrefs.kasUser(this).isEmpty()) {
+            lastRenewAttemptMs = now;
+            CertManager.requestAsync(this, null);
+        }
+    }
+
+    // ------------------------------------------------------------------ motion detection
+
+    private File motionDir() {
+        return MotionStore.defaultDir(this);
+    }
+
+    @Override
+    public MotionStore motionStore() {
+        return new MotionStore(motionDir());
+    }
+
+    private MotionLog motionLog() {
+        synchronized (logLock) { // not the service monitor: that one is held by slow operations
+            if (motionLogInstance == null) {
+                motionLogInstance = new MotionLog(new File(motionDir(), "motion.log"), 256 * 1024);
+            }
+            return motionLogInstance;
+        }
+    }
+
+    @Override
+    public String motionLogText() {
+        return motionLog().read(60000);
+    }
+
+    private MotionEngine engineFor(String cameraId) {
+        MotionEngine p = primaryMotion;
+        if (p != null && p.cameraId.equals(cameraId)) return p;
+        SecondaryCapture sc = secondary;
+        if (sc != null && sc.engine().cameraId.equals(cameraId)) return sc.engine();
+        return null;
+    }
+
+    private void stopSecondary() {
+        SecondaryCapture sc = secondary;
+        secondary = null;
+        if (sc != null) sc.stop();
+    }
+
+    private void markUnsupported(String mainId, String otherId, String reason) {
+        String why = reason == null || reason.isEmpty()
+                ? "the second camera could not be used while the first one is running" : reason;
+        AppPrefs.setConcurrentUnsupported(this, mainId + "+" + otherId, why);
+        secondaryState = "not supported: " + why;
+        motionLog().add("[system] Second camera disabled: " + why);
+    }
+
+    /** Starts, probes or stops the second (motion-only) camera. Runs on the worker thread. */
+    private void updateSecondary() {
+        try {
+            if (cams == null) return;
+            String want = AppPrefs.motionSecondary(this);
+            StreamSettings s = currentSettings();
+            CameraCaps wantCam = null;
+            for (CameraCaps c : cams) if (c.id.equals(want)) wantCam = c;
+            MotionConfig mc = want.isEmpty() ? new MotionConfig() : AppPrefs.motionConfig(this, want);
+            boolean should = wantCam != null && !want.equals(s.cameraId) && mc.enabled;
+            if (!should) {
+                if (secondary != null) stopSecondary();
+                secondaryState = want.isEmpty() ? "off" : wantCam == null ? "camera not found"
+                        : want.equals(s.cameraId) ? "off (this is the streamed camera)"
+                        : "off (motion detection is disabled for this camera)";
+                return;
+            }
+            SecondaryCapture sc = secondary;
+            if (sc != null) {
+                if (!sc.engine().cameraId.equals(want)) {
+                    stopSecondary();
+                } else {
+                    sc.engine().setConfig(mc);
+                    long age = System.currentTimeMillis() - secondaryStartedMs;
+                    // Checked on every tick, not just at the start: on phones that cannot run two cameras the two
+                    // sessions evict each other, which shows up as the main camera having to reopen.
+                    boolean mainDisturbed = camera != null && camera.failCount() > mainFailsAtProbe;
+                    if (mainDisturbed || sc.failCount() >= 3) {
+                        String why = mainDisturbed
+                                ? "the main camera was interrupted when the second camera was opened"
+                                : "the second camera keeps failing: " + sc.lastError();
+                        stopSecondary();
+                        markUnsupported(s.cameraId, want, why);
+                        return;
+                    }
+                    if (secondaryState.equals("starting")) {
+                        boolean healthy = sc.isStreaming() && camera != null && camera.isStreaming();
+                        if (healthy && age > 20000) { // only trust it after it has run stably for a while
+                            secondaryState = "running";
+                            motionLog().add("[system] Second camera running: " + sc.engine().label);
+                        } else if (!healthy && age > 40000) {
+                            String err = sc.lastError();
+                            stopSecondary();
+                            markUnsupported(s.cameraId, want, err.isEmpty()
+                                    ? "the second camera did not start within 40 s" : err);
+                        }
+                    }
+                    return;
+                }
+            }
+            String pair = s.cameraId + "+" + want;
+            String known = AppPrefs.concurrentUnsupported(this, pair);
+            if (!known.isEmpty()) {
+                secondaryState = "not supported: " + known;
+                return;
+            }
+            if (Boolean.FALSE.equals(CameraCaps.supportsConcurrent(this, s.cameraId, want))) {
+                markUnsupported(s.cameraId, want, "Android reports that this phone cannot use these two cameras at the same time");
+                return;
+            }
+            if (camera == null || !camera.isStreaming()) {
+                secondaryState = "waiting for the main camera";
+                return;
+            }
+            SecondaryCapture created = new SecondaryCapture(this, wantCam, motionLog(), motionStore(), this::store,
+                    () -> AppPrefs.timelapseConfig(this), () -> currentSettings().title, () -> aac != null);
+            created.engine().setConfig(mc);
+            mainFailsAtProbe = camera.failCount();
+            created.start();
+            secondary = created;
+            secondaryState = "starting";
+            secondaryStartedMs = System.currentTimeMillis();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "second camera handling failed", e);
+            secondaryState = "error: " + e.getMessage();
+        }
+    }
+
+    @Override
+    public String motionJson() {
+        try {
+            StreamSettings s = currentSettings();
+            JSONObject o = new JSONObject();
+            JSONArray arr = new JSONArray();
+            String want = AppPrefs.motionSecondary(this);
+            if (cams != null) {
+                for (CameraCaps c : cams) {
+                    JSONObject cj = new JSONObject()
+                            .put("id", c.id)
+                            .put("facing", c.facingName())
+                            .put("role", c.id.equals(s.cameraId) ? "stream" : c.id.equals(want) ? "secondary" : "idle")
+                            .put("config", AppPrefs.motionConfig(this, c.id).toJson());
+                    MotionEngine e = engineFor(c.id);
+                    if (e != null) cj.put("status", e.statusJson());
+                    arr.put(cj);
+                }
+            }
+            o.put("cameras", arr).put("secondary", want).put("secondaryState", secondaryState);
+            Boolean conc = want.isEmpty() ? null : CameraCaps.supportsConcurrent(this, s.cameraId, want);
+            o.put("concurrentSupported", conc == null ? JSONObject.NULL : conc);
+            o.put("androidKnowsConcurrency", android.os.Build.VERSION.SDK_INT >= 30);
+
+            MotionStore st = motionStore();
+            JSONArray clips = st.list();
+            long used = 0;
+            for (int i = 0; i < clips.length(); i++) used += clips.getJSONObject(i).getLong("bytes");
+            o.put("clips", clips).put("usedBytes", used).put("freeBytes", st.freeBytes())
+                    .put("totalBytes", st.dir().getTotalSpace()).put("path", st.dir().getAbsolutePath());
+            o.put("smsPermission", checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED);
+            o.put("telephony", getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY));
+            return o.toString();
+        } catch (JSONException e) {
+            return "{}";
+        }
+    }
+
+    @Override
+    public String motionAction(String json) throws Exception {
+        JSONObject req = new JSONObject(json);
+        String action = req.optString("action");
+        String result = "";
+        switch (action) {
+            case "config": {
+                String id = requireCamera(req.getString("camera"));
+                MotionConfig cfg;
+                synchronized (motionLock) {
+                    cfg = AppPrefs.motionConfig(this, id);
+                    cfg.merge(req);
+                    AppPrefs.saveMotionConfig(this, id, cfg);
+                }
+                MotionEngine e = engineFor(id);
+                if (e != null) e.setConfig(cfg);
+                worker.post(this::updateSecondary);
+                break;
+            }
+            case "secondary": {
+                String id = req.getString("camera");
+                if (!id.isEmpty()) requireCamera(id);
+                AppPrefs.setMotionSecondary(this, id);
+                for (CameraCaps c : cams) AppPrefs.setConcurrentUnsupported(this, currentSettings().cameraId + "+" + c.id, "");
+                worker.post(this::updateSecondary);
+                break;
+            }
+            case "retrysecondary":
+                for (CameraCaps c : cams) {
+                    for (CameraCaps d : cams) AppPrefs.setConcurrentUnsupported(this, c.id + "+" + d.id, "");
+                }
+                worker.post(this::updateSecondary);
+                break;
+            case "simulate": {
+                MotionEngine e = engineFor(requireCamera(req.getString("camera")));
+                if (e == null) throw new IllegalStateException("This camera is not running right now");
+                e.simulate();
+                break;
+            }
+            case "testsms":
+            case "testurl": {
+                String id = requireCamera(req.getString("camera"));
+                MotionEngine e = engineFor(id);
+                MotionEngine temp = null;
+                if (e == null) { // idle camera: a throw-away engine is enough to send the test message
+                    CameraCaps c = camById(id);
+                    temp = new MotionEngine(this, id, c.facingName() + "_" + id, motionLog(), motionStore(),
+                            new MotionClipRecorder.Source() {
+                                public byte[] sps() { return null; }
+                                public byte[] pps() { return null; }
+                                public int width() { return 0; }
+                                public int height() { return 0; }
+                                public boolean hasAudio() { return false; }
+                                public int audioSampleRate() { return AudioCapture.SAMPLE_RATE; }
+                                public int audioChannels() { return AudioCapture.CHANNELS; }
+                            }, this::store, () -> AppPrefs.timelapseConfig(this), () -> currentSettings().title);
+                    temp.setConfig(AppPrefs.motionConfig(this, id));
+                    e = temp;
+                }
+                result = action.equals("testsms") ? e.testSms() : e.testUrl();
+                if (temp != null) temp.shutdown();
+                break;
+            }
+            case "delete":
+                if (!motionStore().delete(req.getString("name"))) throw new IllegalArgumentException("Could not delete the clip");
+                break;
+            case "clearlog":
+                motionLog().clear();
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown action '" + action + "'");
+        }
+        return new JSONObject(motionJson()).put("result", result).toString();
+    }
+
+    private String requireCamera(String id) {
+        if (cams != null) for (CameraCaps c : cams) if (c.id.equals(id)) return id;
+        throw new IllegalArgumentException("Unknown camera '" + id + "'");
+    }
+
+    // ------------------------------------------------------------------ timelapse
+
+    private TimelapseStore store() {
+        File base = getExternalFilesDir("timelapse");
+        if (base == null) base = new File(createDeviceProtectedStorageContext().getFilesDir(), "timelapse");
+        base.mkdirs();
+        synchronized (storeLock) { // one instance, so its listing cache actually works
+            if (tlStore == null || !base.equals(tlStoreRoot)) {
+                tlStore = new TimelapseStore(base);
+                tlStoreRoot = base;
+            }
+            return tlStore;
+        }
+    }
+
+    /** Makes the recorder match the persisted "timelapse active" flag. */
+    private synchronized void syncTimelapse() {
+        boolean want = AppPrefs.timelapseActive(this);
+        if (want && !timelapse.isActive()) timelapse.start(AppPrefs.timelapseConfig(this));
+        else if (!want && timelapse.isActive()) timelapse.stop();
     }
 
     private CameraCaps camById(String id) {
@@ -354,7 +759,13 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         if (hub != null) hub.publish(pcm, len);
         AacEncoder enc = aac;
         RtspServer r = rtsp;
-        if (enc != null && r != null && r.wantsAudio()) enc.encode(pcm, len, ptsUs);
+        if (enc != null && r != null && (r.wantsAudio() || motionNeedsAudio())) enc.encode(pcm, len, ptsUs);
+    }
+
+    private boolean motionNeedsAudio() {
+        MotionEngine m = primaryMotion;
+        SecondaryCapture sc = secondary;
+        return (m != null && m.needsAudio()) || (sc != null && sc.engine().needsAudio());
     }
 
     private long lastNotifyMs;
@@ -366,6 +777,15 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             try {
                 long now = System.currentTimeMillis();
                 if (now - lastNotifyMs > 30000) updateNotification();
+                if (AppPrefs.timelapseActive(StreamService.this) && !timelapse.isActive()
+                        && !timelapse.errorMessage().isEmpty()) {
+                    AppPrefs.setTimelapseActive(StreamService.this, false); // stopped itself (e.g. storage full)
+                }
+                if (now - lastCertCheckMs > 10 * 60 * 1000L && now - startedAtMs > 60000) {
+                    lastCertCheckMs = now;
+                    certMaintenance(now);
+                }
+                updateSecondary();
                 AudioCapture ac = audioCapture;
                 if (ac != null && !ac.isRunning()) {
                     Log.w(TAG, "audio capture stopped, restarting capture", null);
@@ -410,6 +830,11 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         }
 
         @Override
+        public String title() {
+            return currentSettings().title;
+        }
+
+        @Override
         public boolean hasAudio() {
             return aac != null;
         }
@@ -447,6 +872,8 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             o.put("audioAvailable", audioHub != null);
             o.put("rtspAvailable", h264 != null);
             o.put("httpPort", AppPrefs.httpPort(this));
+            o.put("https", new JSONObject().put("active", https != null).put("port", AppPrefs.httpsPort(this))
+                    .put("domain", AppPrefs.certDomain(this)));
             o.put("rtspPort", AppPrefs.rtspPort(this));
             return o.toString();
         } catch (JSONException e) {
@@ -482,6 +909,7 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             o.put("audioClients", a == null ? 0 : a.subscriberCount());
             o.put("droppedJpeg", p == null ? 0 : p.droppedJpeg());
             o.put("droppedVideo", p == null ? 0 : p.droppedVideo());
+            o.put("battery", batteryJson());
             o.put("uptimeSec", startedAtMs == 0 ? 0 : (System.currentTimeMillis() - startedAtMs) / 1000);
             String err = error;
             if (err.isEmpty() && c != null) err = c.lastError();
@@ -490,6 +918,19 @@ public class StreamService extends Service implements StreamBackend, CameraContr
         } catch (JSONException e) {
             return "{}";
         }
+    }
+
+    private JSONObject batteryJson() throws JSONException {
+        Intent b = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        JSONObject o = new JSONObject();
+        if (b == null) return o.put("percent", -1).put("charging", false);
+        int level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+        int scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
+        int status = b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1);
+        boolean charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING
+                || status == android.os.BatteryManager.BATTERY_STATUS_FULL
+                || b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
+        return o.put("percent", level < 0 || scale <= 0 ? -1 : level * 100 / scale).put("charging", charging);
     }
 
     /** Merge, validate and apply settings. Capture is restarted only if the change needs it. */
@@ -529,6 +970,101 @@ public class StreamService extends Service implements StreamBackend, CameraContr
             }
         });
         return updated.toJson().toString();
+    }
+
+    @Override
+    public String setOverlayText(String stream, String timelapseText) throws Exception {
+        if (stream != null) applySettings(new JSONObject().put("overlayText", stream).toString());
+        if (timelapseText != null) {
+            timelapseAction(new JSONObject().put("action", "config").put("overlayText", timelapseText).toString());
+        }
+        TimelapseConfig cfg = AppPrefs.timelapseConfig(this);
+        return new JSONObject()
+                .put("stream", currentSettings().overlayText)
+                .put("timelapse", cfg.overlayText)
+                .put("timelapseOverlayEnabled", cfg.overlay)
+                .toString();
+    }
+
+    @Override
+    public long timelapseActiveFrames(String session) {
+        return timelapse.isActive() && session.equals(timelapse.activeSessionName()) ? timelapse.frameCount() : -1;
+    }
+
+    @Override
+    public TimelapseStore timelapseStore() {
+        return store();
+    }
+
+    @Override
+    public String timelapseJson() {
+        try {
+            TimelapseStore st = store();
+            JSONObject o = timelapse.statusJson();
+            o.put("config", AppPrefs.timelapseConfig(this).toJson());
+            JSONArray sessions = st.list(timelapse.activeSessionName(), timelapse.frameCount(), timelapse.imageBytes());
+            long used = 0;
+            for (int i = 0; i < sessions.length(); i++) {
+                JSONObject s = sessions.getJSONObject(i);
+                used += s.getLong("imageBytes") + s.getLong("videoBytes");
+            }
+            o.put("sessions", sessions);
+            o.put("usedBytes", used);
+            o.put("freeBytes", st.freeBytes());
+            o.put("totalBytes", st.root().getTotalSpace());
+            o.put("path", st.root().getAbsolutePath());
+            return o.toString();
+        } catch (JSONException e) {
+            return "{}";
+        }
+    }
+
+    /** start | stop | config | delete | rename; see {@link StreamBackend#timelapseAction}. */
+    @Override
+    public synchronized String timelapseAction(String json) throws Exception {
+        JSONObject req = new JSONObject(json);
+        String action = req.optString("action");
+        TimelapseStore st = store();
+        switch (action) {
+            case "config": {
+                TimelapseConfig cfg = AppPrefs.timelapseConfig(this);
+                cfg.merge(req);
+                AppPrefs.saveTimelapseConfig(this, cfg);
+                if (timelapse.isActive()) timelapse.updateConfig(cfg);
+                break;
+            }
+            case "start": {
+                TimelapseConfig cfg = AppPrefs.timelapseConfig(this);
+                cfg.merge(req);
+                AppPrefs.saveTimelapseConfig(this, cfg);
+                AppPrefs.setTimelapseActive(this, true);
+                syncTimelapse();
+                break;
+            }
+            case "stop":
+                AppPrefs.setTimelapseActive(this, false);
+                syncTimelapse();
+                break;
+            case "delete": {
+                String name = req.getString("session");
+                if (isActiveSession(name)) throw new IllegalStateException("Stop the running timelapse first");
+                if (!st.delete(name)) throw new IllegalArgumentException("Could not delete '" + name + "'");
+                break;
+            }
+            case "rename": {
+                String name = req.getString("session");
+                if (isActiveSession(name)) throw new IllegalStateException("Stop the running timelapse first");
+                st.rename(name, req.getString("name"));
+                break;
+            }
+            default:
+                throw new IllegalArgumentException("Unknown action '" + action + "'");
+        }
+        return timelapseJson();
+    }
+
+    private boolean isActiveSession(String name) {
+        return timelapse.isActive() && name.equals(timelapse.activeSessionName());
     }
 
     @Override

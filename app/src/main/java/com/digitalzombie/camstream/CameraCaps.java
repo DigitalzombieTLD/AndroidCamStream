@@ -132,6 +132,23 @@ final class CameraCaps {
         return out;
     }
 
+    /**
+     * Whether Android says both cameras can be open at the same time: true/false on Android 11+, null (unknown, only
+     * trying tells) on older versions.
+     */
+    static Boolean supportsConcurrent(Context ctx, String idA, String idB) {
+        if (android.os.Build.VERSION.SDK_INT < 30) return null;
+        try {
+            CameraManager m = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+            for (java.util.Set<String> set : m.getConcurrentCameraIds()) {
+                if (set.contains(idA) && set.contains(idB)) return true;
+            }
+            return false;
+        } catch (CameraAccessException | RuntimeException e) {
+            return null;
+        }
+    }
+
     String facingName() {
         return facing == CameraCharacteristics.LENS_FACING_BACK ? "back"
                 : facing == CameraCharacteristics.LENS_FACING_FRONT ? "front" : "external";

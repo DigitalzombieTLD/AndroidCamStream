@@ -13,7 +13,7 @@ import java.util.List;
 /** Hardware H.264 encoder fed with NV21 frames; emits Annex-B access units. */
 final class H264Encoder {
     interface Output {
-        void onAccessUnit(byte[] data, int off, int len, long ptsUs);
+        void onAccessUnit(byte[] data, int off, int len, long ptsUs, boolean keyFrame);
     }
 
     private static final String TAG = "H264Encoder";
@@ -147,25 +147,31 @@ final class H264Encoder {
             if (ptsUs <= lastPts) ptsUs = lastPts + 1;
             lastPts = ptsUs;
             int size = width * height * 3 / 2;
-            Image img = flexibleInput ? c.getInputImage(idx) : null;
-            if (img != null) {
-                fillImage(img, nv21);
-                img.close();
-            } else {
-                flexibleInput = false;
-                ByteBuffer buf = c.getInputBuffer(idx);
-                fillSemiPlanar(buf, nv21);
-            }
+            if (!fillInput(c, idx, nv21, width, height, flexibleInput)) flexibleInput = false;
             c.queueInputBuffer(idx, 0, size, ptsUs, 0);
         } catch (RuntimeException e) {
             Log.w(TAG, "encode failed", e);
         }
     }
 
-    private void fillImage(Image img, byte[] nv21) {
+    /**
+     * Copies an NV21 frame into codec input buffer {@code idx}.
+     *
+     * @return false if the codec gives no Image access (the semi-planar fallback was used instead)
+     */
+    static boolean fillInput(MediaCodec c, int idx, byte[] nv21, int w, int h, boolean tryImage) {
+        Image img = tryImage ? c.getInputImage(idx) : null;
+        if (img != null) {
+            fillImage(img, nv21, w, h);
+            img.close();
+            return true;
+        }
+        fillSemiPlanar(c.getInputBuffer(idx), nv21, w, h);
+        return false;
+    }
+
+    private static void fillImage(Image img, byte[] nv21, int w, int h) {
         Image.Plane[] p = img.getPlanes();
-        int w = width;
-        int h = height;
 
         ByteBuffer y = p[0].getBuffer();
         int yRow = p[0].getRowStride();
@@ -199,8 +205,8 @@ final class H264Encoder {
     }
 
     /** Fallback for codecs without Image access: assume tightly packed NV12. */
-    private void fillSemiPlanar(ByteBuffer buf, byte[] nv21) {
-        int ySize = width * height;
+    private static void fillSemiPlanar(ByteBuffer buf, byte[] nv21, int w, int h) {
+        int ySize = w * h;
         buf.clear();
         buf.put(nv21, 0, ySize);
         for (int i = ySize; i + 1 < ySize * 3 / 2; i += 2) {
@@ -235,7 +241,8 @@ final class H264Encoder {
                         }
                         if (!configOnly) {
                             framesOut++;
-                            output.onAccessUnit(outBuf, 0, info.size, info.presentationTimeUs);
+                            output.onAccessUnit(outBuf, 0, info.size, info.presentationTimeUs,
+                                    (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0);
                         }
                     }
                     codec.releaseOutputBuffer(idx, false);

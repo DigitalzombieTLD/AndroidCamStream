@@ -1,6 +1,8 @@
 package com.digitalzombie.camstream;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -30,6 +32,7 @@ final class HttpServer {
     private final int port;
     private final Auth auth;
     private final StreamBackend backend;
+    private final javax.net.ServerSocketFactory socketFactory; // null = plain HTTP
     private final ExecutorService pool = Executors.newCachedThreadPool(new ThreadFactory() {
         private int n;
 
@@ -44,13 +47,19 @@ final class HttpServer {
     private volatile boolean running;
 
     HttpServer(int port, Auth auth, StreamBackend backend) {
+        this(port, auth, backend, null);
+    }
+
+    /** @param socketFactory an SSLServerSocketFactory for HTTPS, or null for plain HTTP */
+    HttpServer(int port, Auth auth, StreamBackend backend, javax.net.ServerSocketFactory socketFactory) {
         this.port = port;
         this.auth = auth;
         this.backend = backend;
+        this.socketFactory = socketFactory;
     }
 
     void start() throws IOException {
-        ServerSocket s = new ServerSocket();
+        ServerSocket s = socketFactory != null ? socketFactory.createServerSocket() : new ServerSocket();
         s.setReuseAddress(true);
         s.bind(new InetSocketAddress(port));
         server = s;
@@ -86,6 +95,7 @@ final class HttpServer {
     private static final class Request {
         String method;
         String path;
+        String query = "";
         Map<String, String> headers = new HashMap<>();
         byte[] body = new byte[0];
     }
@@ -105,8 +115,8 @@ final class HttpServer {
                 return;
             }
             route(req, out);
-        } catch (SocketException e) {
-            // client went away
+        } catch (SocketException | javax.net.ssl.SSLException e) {
+            // client went away or failed the TLS handshake (scanners, untrusted-certificate warnings, ...)
         } catch (Exception e) {
             Log.w(TAG, "request failed", e);
         } finally {
@@ -139,10 +149,59 @@ final class HttpServer {
             respondJson(out, 200, backend.statusJson());
         } else if (get && path.equals("/api/settings")) {
             respondJson(out, 200, backend.settingsJson());
+        } else if (get && path.equals("/favicon.ico")) {
+            respond(out, 204, "image/x-icon", new byte[0], "");
+        } else if (get && path.equals("/api/overlay")) {
+            // Plain GET on purpose, so the text can be changed from a browser address bar or a simple script.
+            Map<String, String> q = parseQuery(req.query);
+            String both = q.get("text");
+            String stream = q.containsKey("stream") ? q.get("stream") : both;
+            String timelapse = q.containsKey("timelapse") ? q.get("timelapse") : both;
+            try {
+                respondJson(out, 200, backend.setOverlayText(stream, timelapse));
+            } catch (Exception e) {
+                respondJson(out, 400, "{\"error\":" + org.json.JSONObject.quote(String.valueOf(e.getMessage())) + "}");
+            }
+        } else if (get && path.equals("/api/motion/log")) {
+            respond(out, 200, "text/plain; charset=utf-8", backend.motionLogText().getBytes(StandardCharsets.UTF_8),
+                    "Cache-Control: no-store\r\n");
+        } else if (get && path.equals("/api/motion")) {
+            respondJson(out, 200, backend.motionJson());
+        } else if (req.method.equals("POST") && path.equals("/api/motion")) {
+            if (!isJson(req)) {
+                respondJson(out, 415, "{\"error\":\"Content-Type must be application/json\"}");
+                return;
+            }
+            try {
+                respondJson(out, 200, backend.motionAction(new String(req.body, StandardCharsets.UTF_8)));
+            } catch (Exception e) {
+                respondJson(out, 400, "{\"error\":" + org.json.JSONObject.quote(String.valueOf(e.getMessage())) + "}");
+            }
+        } else if (get && path.startsWith("/motion/")) {
+            MotionStore ms = backend.motionStore();
+            File f = ms == null ? null : ms.file(path.substring("/motion/".length()));
+            if (f == null || !f.isFile()) {
+                respond(out, 404, "text/plain", "Not found".getBytes(StandardCharsets.UTF_8), "");
+            } else {
+                serveFile(out, f, "video/mp4", req.headers.get("range"), req.query.contains("download=1") ? f.getName() : null);
+            }
+        } else if (get && path.equals("/api/timelapse")) {
+            respondJson(out, 200, backend.timelapseJson());
+        } else if (req.method.equals("POST") && path.equals("/api/timelapse")) {
+            if (!isJson(req)) {
+                respondJson(out, 415, "{\"error\":\"Content-Type must be application/json\"}");
+                return;
+            }
+            try {
+                respondJson(out, 200, backend.timelapseAction(new String(req.body, StandardCharsets.UTF_8)));
+            } catch (Exception e) {
+                respondJson(out, 400, "{\"error\":" + org.json.JSONObject.quote(String.valueOf(e.getMessage())) + "}");
+            }
+        } else if (get && path.startsWith("/timelapse/")) {
+            serveTimelapse(req, out);
         } else if (req.method.equals("POST") && path.equals("/api/settings")) {
             // Requiring JSON content type blocks cross-site form posts (they would need a CORS preflight).
-            String ct = req.headers.get("content-type");
-            if (ct == null || !ct.toLowerCase(Locale.ROOT).startsWith("application/json")) {
+            if (!isJson(req)) {
                 respondJson(out, 415, "{\"error\":\"Content-Type must be application/json\"}");
                 return;
             }
@@ -154,6 +213,127 @@ final class HttpServer {
         } else {
             respond(out, 404, "text/plain", "Not found".getBytes(StandardCharsets.UTF_8), "");
         }
+    }
+
+    static Map<String, String> parseQuery(String query) {
+        Map<String, String> m = new HashMap<>();
+        if (query == null || query.isEmpty()) return m;
+        for (String pair : query.split("&")) {
+            if (pair.isEmpty()) continue;
+            int eq = pair.indexOf('=');
+            try {
+                String k = java.net.URLDecoder.decode(eq < 0 ? pair : pair.substring(0, eq), "UTF-8");
+                String v = eq < 0 ? "" : java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                m.put(k, v);
+            } catch (java.io.UnsupportedEncodingException | IllegalArgumentException ignored) {
+                // skip malformed pairs
+            }
+        }
+        return m;
+    }
+
+    private static boolean isJson(Request req) {
+        String ct = req.headers.get("content-type");
+        return ct != null && ct.toLowerCase(Locale.ROOT).startsWith("application/json");
+    }
+
+    /** /timelapse/&lt;session&gt;/video.mp4 | images.zip | last.jpg  (add ?download=1 to force a download). */
+    private void serveTimelapse(Request req, OutputStream out) throws IOException {
+        TimelapseStore store = backend.timelapseStore();
+        String[] parts = req.path.split("/");
+        if (store == null || parts.length != 4 || !TimelapseStore.validName(parts[2])) {
+            respond(out, 404, "text/plain", "Not found".getBytes(StandardCharsets.UTF_8), "");
+            return;
+        }
+        String session = parts[2];
+        String file = parts[3];
+        boolean download = req.query.contains("download=1");
+        File dir = store.sessionDir(session);
+        if (dir == null || !dir.isDirectory()) {
+            respond(out, 404, "text/plain", "No such session".getBytes(StandardCharsets.UTF_8), "");
+        } else if (file.equals("video.mp4")) {
+            File video = new File(dir, TimelapseStore.VIDEO_FILE);
+            if (!video.isFile()) {
+                respond(out, 404, "text/plain", "No video in this session".getBytes(StandardCharsets.UTF_8), "");
+                return;
+            }
+            serveFile(out, video, "video/mp4", req.headers.get("range"), download ? session + ".mp4" : null);
+        } else if (file.equals("images.zip")) {
+            String head = "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n"
+                    + "Content-Disposition: attachment; filename=\"" + session + ".zip\"\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(head.getBytes(StandardCharsets.ISO_8859_1));
+            store.writeZip(session, out);
+            out.flush();
+        } else if (file.equals("last.jpg")) {
+            File last = store.latestFrame(session, backend.timelapseActiveFrames(session));
+            if (last == null) {
+                respond(out, 404, "text/plain", "No frames yet".getBytes(StandardCharsets.UTF_8), "");
+                return;
+            }
+            serveFile(out, last, "image/jpeg", null, null);
+        } else {
+            respond(out, 404, "text/plain", "Not found".getBytes(StandardCharsets.UTF_8), "");
+        }
+    }
+
+    /** Serves a file with single-range support (needed for seeking in browser video players). */
+    private static void serveFile(OutputStream out, File f, String type, String rangeHeader, String downloadName)
+            throws IOException {
+        long size = f.length();
+        long start = 0;
+        long end = size - 1;
+        boolean partial = false;
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=") && !rangeHeader.contains(",")) {
+            String[] r = rangeHeader.substring(6).trim().split("-", -1);
+            try {
+                if (r[0].isEmpty()) { // suffix range: last N bytes
+                    start = Math.max(0, size - Long.parseLong(r[1]));
+                } else {
+                    start = Long.parseLong(r[0]);
+                    if (r.length > 1 && !r[1].isEmpty()) end = Math.min(end, Long.parseLong(r[1]));
+                }
+                partial = true;
+            } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
+                partial = false;
+                start = 0;
+                end = size - 1;
+            }
+            if (partial && (start > end || start >= size)) {
+                respond(out, 416, "text/plain", new byte[0], "Content-Range: bytes */" + size + "\r\n");
+                return;
+            }
+        }
+        long length = end - start + 1;
+        StringBuilder h = new StringBuilder();
+        h.append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+        h.append("Content-Type: ").append(type).append("\r\n");
+        h.append("Content-Length: ").append(length).append("\r\n");
+        h.append("Accept-Ranges: bytes\r\n");
+        if (partial) h.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(size)
+                .append("\r\n");
+        if (downloadName != null) {
+            h.append("Content-Disposition: attachment; filename=\"").append(downloadName).append("\"\r\n");
+        }
+        h.append("Connection: close\r\n\r\n");
+        out.write(h.toString().getBytes(StandardCharsets.ISO_8859_1));
+        try (FileInputStream in = new FileInputStream(f)) {
+            long skipped = 0;
+            while (skipped < start) {
+                long n = in.skip(start - skipped);
+                if (n <= 0) break;
+                skipped += n;
+            }
+            byte[] buf = new byte[64 * 1024];
+            long left = length;
+            while (left > 0) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n < 0) break;
+                out.write(buf, 0, n);
+                left -= n;
+            }
+        }
+        out.flush();
     }
 
     private void serveMjpeg(OutputStream out) throws IOException {
@@ -268,7 +448,10 @@ final class HttpServer {
             case 400: return "Bad Request";
             case 401: return "Unauthorized";
             case 404: return "Not Found";
+            case 204: return "No Content";
+            case 206: return "Partial Content";
             case 415: return "Unsupported Media Type";
+            case 416: return "Range Not Satisfiable";
             case 503: return "Service Unavailable";
             default: return "Error";
         }
@@ -301,6 +484,7 @@ final class HttpServer {
         String target = parts[1];
         int q = target.indexOf('?');
         r.path = q >= 0 ? target.substring(0, q) : target;
+        r.query = q >= 0 ? target.substring(q + 1) : "";
         for (int i = 0; i < 100; i++) {
             String h = readLine(in, 8192);
             if (h == null || h.isEmpty()) break;

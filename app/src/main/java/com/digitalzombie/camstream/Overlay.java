@@ -11,6 +11,20 @@ import android.graphics.Typeface;
  * to per-pixel alpha/Y/U/V; each frame only blends that little rectangle.
  */
 final class Overlay {
+    /** Look of an overlay: where it goes and how the text is drawn. */
+    static final class Style {
+        String pos = "tl";
+        String font = "sans-serif";
+        boolean bold = true;
+        boolean italic = false;
+        String color = "#FFFFFF";
+        int size = 4; // percent of frame height
+
+        String key() {
+            return pos + '|' + font + '|' + bold + '|' + italic + '|' + color + '|' + size;
+        }
+    }
+
     private String signature = "";
     private boolean active;
     private int bw;
@@ -22,12 +36,11 @@ final class Overlay {
     private byte[] cb; // chroma planes at half resolution
     private byte[] cr;
 
-    /** Draws the overlay described by {@code s} into an NV21 frame of the given (already rotated) size. */
-    void apply(byte[] nv21, int w, int h, StreamSettings s) {
-        String text = s.overlayText == null ? "" : s.overlayText.trim();
+    /** Draws {@code text} (may contain newlines) into an NV21 frame of the given (already rotated) size. */
+    void apply(byte[] nv21, int w, int h, String text, Style s) {
+        text = text == null ? "" : text.trim();
         if (text.isEmpty()) return;
-        String sig = text + '|' + s.overlayPos + '|' + s.overlayFont + '|' + s.overlayBold + '|'
-                + s.overlayItalic + '|' + s.overlayColor + '|' + s.overlaySize + '|' + w + 'x' + h;
+        String sig = text + '|' + s.key() + '|' + w + 'x' + h;
         if (!sig.equals(signature)) {
             signature = sig;
             build(text, w, h, s);
@@ -72,12 +85,12 @@ final class Overlay {
         return (a0 + a1 + a2 + a3) / 4;
     }
 
-    private void build(String text, int w, int h, StreamSettings s) {
+    private void build(String text, int w, int h, Style s) {
         active = false;
-        int style = (s.overlayBold ? Typeface.BOLD : 0) | (s.overlayItalic ? Typeface.ITALIC : 0);
+        int style = (s.bold ? Typeface.BOLD : 0) | (s.italic ? Typeface.ITALIC : 0);
         Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        fill.setTypeface(Typeface.create(s.overlayFont, style));
-        int color = Color.parseColor(s.overlayColor);
+        fill.setTypeface(Typeface.create(s.font, style));
+        int color = Color.parseColor(s.color);
         fill.setColor(color);
         Paint stroke = new Paint(fill);
         stroke.setStyle(Paint.Style.STROKE);
@@ -88,7 +101,7 @@ final class Overlay {
 
         int margin = Math.max(8, h / 50) & ~1;
         String[] lines = text.split("\n", -1);
-        float size = Math.max(8f, h * s.overlaySize / 100f);
+        float size = Math.max(8f, h * s.size / 100f);
         float widest = 0;
         for (int pass = 0; pass < 2; pass++) {
             fill.setTextSize(size);
@@ -146,7 +159,7 @@ final class Overlay {
             }
         }
 
-        String pos = s.overlayPos;
+        String pos = s.pos;
         if (pos.endsWith("l")) x = margin;
         else if (pos.endsWith("r")) x = w - bw - margin;
         else x = (w - bw) / 2;

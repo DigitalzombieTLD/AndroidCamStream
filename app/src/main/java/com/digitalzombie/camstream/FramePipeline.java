@@ -16,6 +16,8 @@ final class FramePipeline {
     private final JpegHub jpegHub;
     private final H264Encoder encoder; // null if H.264 is unavailable
     private final RtspServer rtsp;
+    private final TimelapseRecorder timelapse; // may be null
+    private final MotionEngine motion; // may be null
     private final YuvUtil yuv = new YuvUtil();
     private final Overlay overlay = new Overlay();
     private final FrameWorker jpegWorker;
@@ -34,10 +36,13 @@ final class FramePipeline {
     private int fpsWindowCount;
     private volatile float measuredFps;
 
-    FramePipeline(JpegHub jpegHub, H264Encoder encoder, RtspServer rtsp, StreamSettings settings) {
+    FramePipeline(JpegHub jpegHub, H264Encoder encoder, RtspServer rtsp, TimelapseRecorder timelapse,
+                  MotionEngine motion, StreamSettings settings) {
         this.jpegHub = jpegHub;
         this.encoder = encoder;
         this.rtsp = rtsp;
+        this.timelapse = timelapse;
+        this.motion = motion;
         this.settings = settings;
         this.jpegWorker = new FrameWorker("jpeg-worker", android.os.Process.THREAD_PRIORITY_VIDEO, this::compressJpeg);
         this.videoWorker = new FrameWorker("video-worker", android.os.Process.THREAD_PRIORITY_VIDEO,
@@ -80,9 +85,13 @@ final class FramePipeline {
     void onImage(Image image) {
         framesIn++;
         updateFps();
+        if (motion != null) motion.analyze(image); // cheap: looks at the luma plane only, at most 5 times a second
         boolean needJpeg = jpegHub.wantsFrames();
-        boolean needVideo = encoder != null && (rtsp.wantsVideo() || !encoder.hasConfig());
-        if (!needJpeg && !needVideo) return;
+        boolean needVideo = encoder != null
+                && (rtsp.wantsVideo() || !encoder.hasConfig() || (motion != null && motion.needsEncoder()));
+        boolean needTimelapse = timelapse != null && timelapse.due();
+        boolean needMotionTimelapse = motion != null && motion.timelapse().due();
+        if (!needJpeg && !needVideo && !needTimelapse && !needMotionTimelapse) return;
 
         StreamSettings s = settings;
         int w = image.getWidth();
@@ -108,7 +117,10 @@ final class FramePipeline {
         }
         outWidth = ow;
         outHeight = oh;
-        overlay.apply(frame, ow, oh, s);
+        // the timelapse copies the frame first: it has its own overlay, not the stream's
+        if (needTimelapse) timelapse.offer(frame, ow, oh);
+        if (needMotionTimelapse) motion.timelapse().offer(frame, ow, oh);
+        overlay.apply(frame, ow, oh, s.overlayText, s.overlayStyle());
 
         if (needJpeg) jpegWorker.offer(frame, ow, oh, ptsUs);
         if (needVideo) videoWorker.offer(frame, ow, oh, ptsUs);

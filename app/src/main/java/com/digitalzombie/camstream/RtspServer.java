@@ -44,6 +44,8 @@ final class RtspServer {
 
         byte[] pps();
 
+        String title();
+
         boolean hasAudio();
 
         int audioSampleRate();
@@ -367,7 +369,8 @@ final class RtspServer {
         StringBuilder sb = new StringBuilder();
         sb.append("v=0\r\n");
         sb.append("o=- ").append(System.currentTimeMillis() / 1000).append(" 1 IN IP4 ").append(host).append("\r\n");
-        sb.append("s=CamStream\r\n");
+        String title = media.title() == null ? "CamStream" : media.title().replaceAll("[\\r\\n]+", " ");
+        sb.append("s=").append(title).append("\r\n");
         sb.append("c=IN IP4 0.0.0.0\r\n");
         sb.append("t=0 0\r\n");
         sb.append("a=control:*\r\n");

@@ -46,6 +46,9 @@ final class StreamSettings {
     boolean stabilization = false;
     float focusDistance = 0f;
 
+    // identification
+    String title = "CamStream";
+
     // overlay
     String overlayText = "";
     String overlayPos = "tl";
@@ -54,6 +57,17 @@ final class StreamSettings {
     boolean overlayItalic = false;
     String overlayColor = "#FFFFFF";
     int overlaySize = 4; // percent of frame height
+
+    Overlay.Style overlayStyle() {
+        Overlay.Style st = new Overlay.Style();
+        st.pos = overlayPos;
+        st.font = overlayFont;
+        st.bold = overlayBold;
+        st.italic = overlayItalic;
+        st.color = overlayColor;
+        st.size = overlaySize;
+        return st;
+    }
 
     StreamSettings copy() {
         try {
@@ -88,6 +102,7 @@ final class StreamSettings {
             o.put("awbLock", awbLock);
             o.put("stabilization", stabilization);
             o.put("focusDistance", focusDistance);
+            o.put("title", title);
             o.put("overlayText", overlayText);
             o.put("overlayPos", overlayPos);
             o.put("overlayFont", overlayFont);
@@ -129,6 +144,7 @@ final class StreamSettings {
         if (p.has("awbLock")) awbLock = p.getBoolean("awbLock");
         if (p.has("stabilization")) stabilization = p.getBoolean("stabilization");
         if (p.has("focusDistance")) focusDistance = (float) p.getDouble("focusDistance");
+        if (p.has("title")) title = p.getString("title");
         if (p.has("overlayText")) overlayText = p.getString("overlayText");
         if (p.has("overlayPos")) overlayPos = p.getString("overlayPos");
         if (p.has("overlayFont")) overlayFont = p.getString("overlayFont");
@@ -168,6 +184,9 @@ final class StreamSettings {
         if (!OVERLAY_FONTS.contains(overlayFont)) throw new IllegalArgumentException("invalid overlayFont");
         if (!COLOR.matcher(overlayColor).matches()) throw new IllegalArgumentException("overlayColor must be #RRGGBB");
         if (overlayText.length() > 200) overlayText = overlayText.substring(0, 200);
+        title = title.replaceAll("[\\r\\n]+", " ").trim();
+        if (title.length() > 60) title = title.substring(0, 60);
+        if (title.isEmpty()) title = "CamStream";
         overlaySize = clamp(overlaySize, 1, 20);
         jpegQuality = clamp(jpegQuality, 10, 100);
         bitrateKbps = clamp(bitrateKbps, 200, 40000);
